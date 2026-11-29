@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Minimal self-contained test runner (no external dependencies).
 #include <cstdio>
+#include <unistd.h>
 #include <cstring>
 #include <functional>
 #include <string>
@@ -11,6 +12,11 @@
 #include "cpu/x64_interpreter.h"
 #include "loader/pe.h"
 #include "tools/demo_pe.h"
+#include "tools/pe_builder.h"
+#include "core/module_loader.h"
+
+#include <filesystem>
+#include <fstream>
 
 using namespace sable;
 
@@ -295,6 +301,91 @@ TEST(cpu_repne_scasb_strlen) {
   g.poke<uint8_t>(0, {'h', 'e', 'l', 'l', 'o', 0});
   CHECK(g.run() == StepResult::Halt);
   CHECK(g.reg(RCX) == 5);
+}
+
+// A game in one folder, its DLL in a separate "system libraries" folder.
+// Both prefer the same base address, so the DLL must be relocated; its
+// exported function pointer table only works if relocation is correct.
+TEST(loader_two_folders_dll_exports_relocation_dllmain) {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("sable_test_" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "game");
+  fs::create_directories(root / "system");
+
+  // ---- testlib.dll
+  PeBuilder dll("testlib.dll", 0x140000000, true);
+  dll.finish_imports();
+  const uint32_t flag = dll.add_zeros(4, 4);
+  const uint32_t add_ten = dll.here();
+  dll.emit({0x48, 0x8D, 0x41, 0x0A, 0xC3});  // lea rax, [rcx+10]; ret
+  const uint32_t fnptr = dll.add_code_pointer(add_ten);
+  const uint32_t call_via_ptr = dll.here();
+  dll.emit({0x48, 0x8B, 0x05});              // mov rax, [rip+fnptr]
+  dll.rel32(fnptr);
+  dll.emit({0xB9, 0x05, 0x00, 0x00, 0x00,    // mov ecx, 5
+            0xFF, 0xE0});                    // jmp rax
+  const uint32_t get_flag = dll.here();
+  dll.emit({0x8B, 0x05});                    // mov eax, [rip+flag]
+  dll.rel32(flag);
+  dll.emit({0xC3});
+  dll.set_entry(dll.here());                 // DllMain
+  dll.emit({0xC7, 0x05});                    // mov dword [rip+flag], 1
+  dll.rel32(flag, 4);
+  dll.emit32(1);
+  dll.emit({0xB8, 0x01, 0x00, 0x00, 0x00, 0xC3});  // mov eax, 1; ret
+  dll.add_export("AddTen", add_ten);
+  dll.add_export("CallViaPtr", call_via_ptr);
+  dll.add_export("GetFlag", get_flag);
+
+  // ---- game.exe
+  PeBuilder exe("game.exe", 0x140000000, false);
+  exe.add_import("testlib.dll", "AddTen");
+  exe.add_import("testlib.dll", "CallViaPtr");
+  exe.add_import("testlib.dll", "GetFlag");
+  exe.add_import("KERNEL32.dll", "ExitProcess");
+  exe.finish_imports();
+  exe.set_entry(exe.here());
+  exe.emit({0x48, 0x83, 0xEC, 0x28, 0xB9, 0x20, 0x00, 0x00, 0x00});  // sub rsp,0x28; mov ecx,32
+  exe.emit({0xFF, 0x15});
+  exe.rel32(exe.iat("AddTen"));                                      // 42
+  exe.emit({0x48, 0x89, 0xC3, 0xFF, 0x15});                          // mov rbx, rax
+  exe.rel32(exe.iat("CallViaPtr"));                                  // 15
+  exe.emit({0x48, 0x01, 0xC3, 0xFF, 0x15});                          // add rbx, rax
+  exe.rel32(exe.iat("GetFlag"));                                     // 1 (set by DllMain)
+  exe.emit({0x48, 0x01, 0xC3, 0x89, 0xD9, 0xFF, 0x15});              // add rbx, rax; mov ecx, ebx
+  exe.rel32(exe.iat("ExitProcess"));
+  exe.emit({0xF4});
+
+  auto write = [](const fs::path& p, const std::vector<uint8_t>& b) {
+    std::ofstream(p, std::ios::binary).write(reinterpret_cast<const char*>(b.data()), b.size());
+  };
+  write(root / "system" / "TestLib.dll", dll.build());  // different case on purpose
+  write(root / "game" / "game.exe", exe.build());
+
+  Runtime rt;
+  rt.set_system_libs(root / "system");
+  rt.load_executable(root / "game" / "game.exe");
+  RunResult r = rt.run({});
+  if (r.last == StepResult::Fault) std::printf("    %s\n", r.error.c_str());
+  CHECK(r.exited);
+  CHECK(r.exit_code == 58);
+  CHECK(rt.loader().native_imports() == 3);
+  CHECK(rt.loader().modules().size() == 2);
+  if (rt.loader().modules().size() == 2) CHECK(rt.loader().modules()[1]->base != 0x140000000ull);
+
+  // Without the system folder the DLL isn't found: imports fall back to stubs.
+  Runtime rt2;
+  rt2.load_executable(root / "game" / "game.exe");
+  CHECK(rt2.loader().native_imports() == 0);
+  fs::remove_all(root);
+}
+
+TEST(loader_api_set_names) {
+  CHECK(ModuleLoader::physical_dll_name("api-ms-win-crt-heap-l1-1-0.dll") == "ucrtbase.dll");
+  CHECK(ModuleLoader::physical_dll_name("api-ms-win-core-synch-l1-2-0.dll").empty());
+  CHECK(ModuleLoader::physical_dll_name("KERNEL32.dll").empty());
+  CHECK(ModuleLoader::physical_dll_name("Bink2Scarlett.dll") == "bink2scarlett.dll");
 }
 
 TEST(hle_get_system_time_as_filetime) {

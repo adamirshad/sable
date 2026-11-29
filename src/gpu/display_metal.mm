@@ -17,10 +17,13 @@ static __weak SableLauncher* g_launcher = nil;
 @property(nonatomic, strong) NSTextField* status;
 @property(nonatomic, strong) NSButton* openButton;
 @property(nonatomic, strong) NSButton* demoButton;
+@property(nonatomic, strong) NSButton* libsButton;
+@property(nonatomic, strong) NSTextField* libsLabel;
 @property(nonatomic) BOOL busy;
 - (void)installInView:(NSView*)view;
 - (void)openPath:(NSString*)path;
 - (void)setStatus:(NSString*)text buttons:(BOOL)show;
+- (void)refreshLibsLabel;
 @end
 
 @implementation SableLauncher
@@ -46,10 +49,22 @@ static __weak SableLauncher* g_launcher = nil;
   self.demoButton.bezelStyle = NSBezelStyleRounded;
   self.demoButton.controlSize = NSControlSizeLarge;
 
-  NSStackView* buttons = [NSStackView stackViewWithViews:@[ self.openButton, self.demoButton ]];
+  self.libsButton = [NSButton buttonWithTitle:@"System Libraries…" target:self action:@selector(chooseSystemLibs:)];
+  self.libsButton.bezelStyle = NSBezelStyleRounded;
+  self.libsButton.controlSize = NSControlSizeLarge;
+
+  NSStackView* buttons = [NSStackView stackViewWithViews:@[ self.openButton, self.libsButton, self.demoButton ]];
   buttons.spacing = 12;
 
-  NSStackView* stack = [NSStackView stackViewWithViews:@[ title, self.status, buttons ]];
+  self.libsLabel = [NSTextField wrappingLabelWithString:@""];
+  self.libsLabel.font = [NSFont systemFontOfSize:12];
+  self.libsLabel.textColor = [NSColor colorWithWhite:0.65 alpha:1];
+  self.libsLabel.alignment = NSTextAlignmentCenter;
+  self.libsLabel.preferredMaxLayoutWidth = 560;
+  self.libsLabel.selectable = YES;
+  [self refreshLibsLabel];
+
+  NSStackView* stack = [NSStackView stackViewWithViews:@[ title, self.status, buttons, self.libsLabel ]];
   stack.orientation = NSUserInterfaceLayoutOrientationVertical;
   stack.alignment = NSLayoutAttributeCenterX;
   stack.spacing = 18;
@@ -75,6 +90,35 @@ static __weak SableLauncher* g_launcher = nil;
   [panel beginSheetModalForWindow:self.window
                 completionHandler:^(NSModalResponse r) {
                   if (r == NSModalResponseOK && panel.URL) [self openPath:panel.URL.path];
+                }];
+}
+
+- (void)refreshLibsLabel {
+  if (self.hooks && self.hooks->system_libs_status)
+    self.libsLabel.stringValue = [NSString stringWithUTF8String:self.hooks->system_libs_status().c_str()];
+}
+
+- (void)chooseSystemLibs:(id)sender {
+  if (self.busy || !self.hooks || !self.hooks->set_system_libs) return;
+  NSOpenPanel* panel = [NSOpenPanel openPanel];
+  panel.title = @"Choose system libraries folder";
+  panel.message = @"Select the folder of system DLLs dumped from your own console. Sable remembers it for every game.";
+  panel.prompt = @"Use Folder";
+  panel.canChooseFiles = NO;
+  panel.canChooseDirectories = YES;
+  panel.allowsMultipleSelection = NO;
+  [panel beginSheetModalForWindow:self.window
+                completionHandler:^(NSModalResponse r) {
+                  if (r != NSModalResponseOK || !panel.URL) return;
+                  std::string err = self.hooks->set_system_libs(panel.URL.path.fileSystemRepresentation);
+                  if (!err.empty()) {
+                    NSAlert* alert = [NSAlert new];
+                    alert.alertStyle = NSAlertStyleWarning;
+                    alert.messageText = @"Can't use this folder";
+                    alert.informativeText = [NSString stringWithUTF8String:err.c_str()];
+                    [alert beginSheetModalForWindow:self.window completionHandler:nil];
+                  }
+                  [self refreshLibsLabel];
                 }];
 }
 
@@ -104,6 +148,7 @@ static __weak SableLauncher* g_launcher = nil;
   self.busy = !show;
   self.openButton.enabled = show;
   self.demoButton.enabled = show;
+  self.libsButton.enabled = show;
   self.openButton.title = show ? @"Open Game…" : @"Running…";
 }
 @end
@@ -195,6 +240,10 @@ static void install_menu(SableLauncher* launcher) {
     open.target = launcher;
     NSMenuItem* demo = [fileMenu addItemWithTitle:@"Run Demo" action:@selector(runDemo:) keyEquivalent:@"d"];
     demo.target = launcher;
+    NSMenuItem* libs = [fileMenu addItemWithTitle:@"Set System Libraries Folder…"
+                                           action:@selector(chooseSystemLibs:)
+                                    keyEquivalent:@"l"];
+    libs.target = launcher;
     [fileMenu addItem:[NSMenuItem separatorItem]];
     [fileMenu addItemWithTitle:@"Close Window" action:@selector(performClose:) keyEquivalent:@"w"];
     fileItem.submenu = fileMenu;

@@ -3,6 +3,7 @@
 
 #include <cstdio>
 #include <fstream>
+#include <iostream>
 #include <iterator>
 
 #include "loader/game_package.h"
@@ -20,19 +21,16 @@ void Runtime::load_executable(const std::filesystem::path& exe) {
   std::ifstream in(exe, std::ios::binary);
   if (!in) throw LoaderError("cannot open " + exe.string());
   std::vector<uint8_t> file((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  load_image(file);
+  std::vector<std::filesystem::path> dirs = {exe.parent_path()};
+  if (!system_libs_.empty()) dirs.push_back(system_libs_);
+  loader_.set_search_paths(dirs);
+  load_image(file, exe.filename().string());
 }
 
-void Runtime::load_image(const std::vector<uint8_t>& file) {
-  image_ = parse_pe(file);
-  if (image_.machine != kMachineAmd64) throw LoaderError("executable is not x86-64");
-  map_pe(image_, file, mem_);
-
-  // Resolve every import to an HLE thunk and patch the import address table.
-  for (const auto& imp : image_.imports) {
-    std::string name = imp.by_ordinal ? ("#" + std::to_string(imp.ordinal)) : imp.name;
-    mem_.write<uint64_t>(image_.image_base + imp.iat_rva, kernel_.bind_import(imp.dll, name));
-  }
+void Runtime::load_image(const std::vector<uint8_t>& file, const std::string& name) {
+  // Map the executable, then load and link every DLL it needs.
+  LoadedModule& main = loader_.load_main(file, name);
+  image_ = main.image;
 
   // Stack + thread environment block (GS-relative on Windows x64).
   mem_.map(kStackTop - kStackSize, kStackSize);
@@ -45,8 +43,48 @@ void Runtime::load_image(const std::vector<uint8_t>& file) {
   s = CpuState{};
   s.gs_base = kTebBase;
   s.gpr[RSP] = (kStackTop - 0x100) & ~0xFull;
+
+  // DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL) for each DLL, dependencies first.
+  for (LoadedModule* m : loader_.init_order()) {
+    if (!m->image.entry_rva) continue;
+    std::string err;
+    uint64_t ok = 0;
+    if (!call_guest(m->base + m->image.entry_rva, {m->base, 1, 0}, &err, &ok))
+      std::cerr << "[loader] DllMain of " << m->name << " did not complete: " << err << " (continuing)\n";
+    else if (!(ok & 0xFFFFFFFF))
+      std::cerr << "[loader] DllMain of " << m->name << " returned FALSE (continuing)\n";
+  }
+
+  s.gpr[RSP] = (kStackTop - 0x100) & ~0xFull;
   cpu_.push64(Kernel::kExitThunk);  // returning from the entry point ends the run
-  s.rip = image_.image_base + image_.entry_rva;
+  s.rip = main.base + image_.entry_rva;
+}
+
+bool Runtime::call_guest(uint64_t fn, std::initializer_list<uint64_t> args, std::string* err, uint64_t* result) {
+  static const Reg kArgRegs[] = {RCX, RDX, R8, R9};
+  const CpuState saved = cpu_.state();
+  auto& s = cpu_.state();
+  int k = 0;
+  for (uint64_t a : args)
+    if (k < 4) s.gpr[kArgRegs[k++]] = a;
+  s.gpr[RSP] = ((s.gpr[RSP] - 0x100) & ~0xFull) - 0x20;  // aligned, with shadow space
+  cpu_.push64(Kernel::kCallReturnThunk);
+  s.rip = fn;
+  kernel_.clear_call_returned();
+
+  StepResult r = StepResult::Ok;
+  uint64_t n = 0;
+  while (r == StepResult::Ok && n++ < kMaxGuestCallSteps) r = cpu_.step();
+  const bool ok = r == StepResult::Halt && kernel_.call_returned();
+  if (!ok && err) {
+    if (r == StepResult::Fault) *err = cpu_.last_error();
+    else if (kernel_.exited()) *err = "it called ExitProcess";
+    else if (r == StepResult::Ok) *err = "it did not return within the step limit";
+    else *err = "it stopped unexpectedly";
+  }
+  if (result) *result = s.gpr[RAX];
+  s = saved;
+  return ok;
 }
 
 RunResult Runtime::run(const RunOptions& opts) {

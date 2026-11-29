@@ -35,7 +35,20 @@ cd sable
 
 - Click **Open Game…** (or press ⌘O) and pick your decrypted game folder or its `.exe` in the standard macOS file picker.
 - **Drag** a game folder or file onto the window.
+- Click **System Libraries…** (⌘L) once to choose the folder of system DLLs you dumped from your own console. Sable remembers it for every game.
 - Click **Run Demo** (⌘D) to run the built-in test program, which checks that the whole pipeline works.
+
+### How DLLs are found
+
+For each function a game imports, Sable uses, in order:
+1. its own implementation (OS-level functions such as memory, threads and files)
+2. the real DLL, loaded from the **game's folder** first, then the **system libraries folder**
+3. a stub that returns 0 and is listed as `[todo]` in the run report
+
+`api-ms-win-crt-*` imports map to `ucrtbase.dll` if you have it. Core OS DLLs
+(`ntdll`, `kernel32`, `kernelbase`, `kernelx`, `user32`...) are never loaded from
+disk, because they talk to the console's kernel directly; Sable emulates them instead.
+The setting is stored in `~/Library/Application Support/Sable/settings.ini`.
 
 The window shows the result of each run. The full log, including the list of
 unimplemented system calls, goes to the Terminal window.
@@ -60,8 +73,8 @@ ship a prebuilt release, put the binary in `bin/`.
 ```
 sable                                # launcher window: pick a game folder or file
 sable gui  [--open <path|demo>]      # same, optionally opening a game right away
-sable run  <game-folder|game.exe> [--window] [--max-steps N] [--trace] [--verbose]
-sable info <game-folder|game.exe>    # executable, sections, imports, HLE coverage
+sable run  <game-folder|game.exe> [--system-libs DIR] [--window] [--max-steps N] [--trace] [--verbose]
+sable info <game-folder|game.exe> [--system-libs DIR]   # modules, imports, HLE coverage
 sable make-demo <out.exe>            # write a tiny test executable
 sable window [--frames N]            # Metal display smoke test
 ```
@@ -93,13 +106,16 @@ cmake -B build && cmake --build build && ctest --test-dir build
 ```
 src/
   core/     memory.*   sparse 4 KiB-paged guest address space
+            module_loader.*  DLL search, loading, relocation, export linking
+            settings.*       per-user settings (system libraries folder)
             runtime.*  wires loader + CPU + kernel together, sets up stack/TEB
   cpu/      x64_interpreter.*  reference x86-64 interpreter (integer subset)
   loader/   pe.*            PE32+ parser/mapper with bounds-checked reads
             game_package.*  folder / exe / XVD detection, MicrosoftGame.config
   kernel/   hle_kernel.*    import thunks -> C++ handlers (Windows x64 ABI)
   gpu/      display_metal.mm  Cocoa + MetalKit window
-  tools/    demo_pe.*       builds the self-test executable
+  tools/    pe_builder.*    writes PE32+ executables/DLLs (tests, demo)
+            demo_pe.*       builds the self-test executable
 tests/      test_main.cpp   CPU, loader and end-to-end tests
 ```
 

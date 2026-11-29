@@ -4,10 +4,12 @@
 #include <atomic>
 #include <cstdint>
 #include <filesystem>
+#include <initializer_list>
 #include <string>
 #include <vector>
 
 #include "core/memory.h"
+#include "core/module_loader.h"
 #include "cpu/x64_interpreter.h"
 #include "kernel/hle_kernel.h"
 #include "loader/pe.h"
@@ -34,17 +36,26 @@ class Runtime {
   static constexpr uint64_t kStackTop = 0x70000000;
   static constexpr uint64_t kStackSize = 1 << 20;
   static constexpr uint64_t kTebBase = 0x6FFF0000;
+  static constexpr uint64_t kMaxGuestCallSteps = 200'000'000;
 
   Runtime();
 
+  // Folder of system DLLs dumped from the user's own console (optional).
+  void set_system_libs(const std::filesystem::path& dir) { system_libs_ = dir; }
+
   void load_executable(const std::filesystem::path& exe);
-  void load_image(const std::vector<uint8_t>& file);
+  void load_image(const std::vector<uint8_t>& file, const std::string& name = "main.exe");
+
+  // Calls guest code with the Windows x64 ABI and waits for it to return.
+  bool call_guest(uint64_t fn, std::initializer_list<uint64_t> args, std::string* err = nullptr,
+                  uint64_t* result = nullptr);
   RunResult run(const RunOptions& opts);
 
   Memory& memory() { return mem_; }
   X64Interpreter& cpu() { return cpu_; }
   Kernel& kernel() { return kernel_; }
   const PeImage& image() const { return image_; }
+  ModuleLoader& loader() { return loader_; }
 
   std::atomic<bool> stop_requested{false};
 
@@ -52,7 +63,9 @@ class Runtime {
   Memory mem_;
   X64Interpreter cpu_;
   Kernel kernel_;
+  ModuleLoader loader_{mem_, kernel_};
   PeImage image_;
+  std::filesystem::path system_libs_;
 };
 
 }  // namespace sable

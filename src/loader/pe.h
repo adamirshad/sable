@@ -33,6 +33,18 @@ struct PeImport {
   uint32_t iat_rva = 0;  // where the resolved address must be written
 };
 
+struct PeExport {
+  std::string name;  // empty for ordinal-only exports
+  uint16_t ordinal = 0;
+  uint32_t rva = 0;
+  std::string forwarder;  // "OTHERDLL.Function" or "OTHERDLL.#12" when forwarded
+};
+
+struct PeReloc {
+  uint32_t rva = 0;
+  uint8_t type = 0;  // 10 = DIR64, 3 = HIGHLOW
+};
+
 struct PeImage {
   uint16_t machine = 0;
   uint16_t subsystem = 0;
@@ -42,12 +54,16 @@ struct PeImage {
   uint32_t size_of_headers = 0;
   std::vector<PeSection> sections;
   std::vector<PeImport> imports;
+  std::vector<PeExport> exports;
+  std::vector<PeReloc> relocs;
 };
 
 constexpr uint16_t kMachineAmd64 = 0x8664;
 
 bool looks_like_pe(const std::vector<uint8_t>& file);
 PeImage parse_pe(const std::vector<uint8_t>& file);
+// Maps at the preferred base, or at `base` applying base relocations.
 void map_pe(const PeImage& img, const std::vector<uint8_t>& file, Memory& mem);
+void map_pe(const PeImage& img, const std::vector<uint8_t>& file, Memory& mem, uint64_t base);
 
 }  // namespace sable

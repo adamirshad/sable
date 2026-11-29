@@ -3,6 +3,8 @@
 // people pick a game folder or file. The start scripts (start.command /
 // start.sh) locate this binary and launch it.
 #include <atomic>
+#include <cctype>
+#include <filesystem>
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
@@ -13,6 +15,7 @@
 #include <thread>
 
 #include "core/runtime.h"
+#include "core/settings.h"
 #include "gpu/display.h"
 #include "loader/game_package.h"
 #include "tools/demo_pe.h"
@@ -29,11 +32,15 @@ static void usage() {
 usage:
   sable                                 open the launcher window (pick a game folder or file)
   sable gui  [--open <path|demo>]       same, optionally opening a game straight away
-  sable run  <game-folder|game.exe> [--window] [--max-steps N] [--trace] [--verbose]
-  sable info <game-folder|game.exe>     inspect a dump: executable, sections, imports, HLE coverage
+  sable run  <game-folder|game.exe> [--system-libs DIR] [--window] [--max-steps N] [--trace] [--verbose]
+  sable info <game-folder|game.exe> [--system-libs DIR]
+                                        inspect a dump: executable, modules, imports, HLE coverage
   sable make-demo <out.exe>             write a tiny test executable (no game needed)
   sable window [--frames N]             open the Metal display on its own (GPU smoke test)
   sable --version
+
+DLLs are loaded from the game's folder, then from the system libraries folder
+(--system-libs, or the one chosen in the launcher).
 
 Sable runs decrypted dumps you made from games you own. It does not include,
 download or derive keys, firmware or game content.
@@ -72,18 +79,44 @@ static std::string summarize(const RunResult& r, const Kernel& k) {
   return s.str();
 }
 
+// --system-libs <dir> on the command line, otherwise the saved setting.
+static std::string system_libs_for(int argc, char** argv) {
+  if (const char* p = flag_str(argc, argv, "--system-libs")) return p;
+  return settings::get(settings::kSystemLibs);
+}
+
+static size_t count_dlls(const std::string& dir) {
+  size_t n = 0;
+  std::error_code ec;
+  for (const auto& e : std::filesystem::directory_iterator(dir, ec)) {
+    std::string ext = e.path().extension().string();
+    for (auto& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (ext == ".dll") ++n;
+  }
+  return n;
+}
+
+static std::string system_libs_status() {
+  const std::string dir = settings::get(settings::kSystemLibs);
+  if (dir.empty()) return "System libraries: not set";
+  if (!std::filesystem::is_directory(dir)) return "System libraries: folder missing (" + dir + ")";
+  return "System libraries: " + dir + " (" + std::to_string(count_dlls(dir)) + " DLLs)";
+}
+
 static GamePackage resolve_or_explain(const char* path) {
   GamePackage g = resolve_game(path);
   if (g.executable.empty()) std::cerr << "error: " << (g.note.empty() ? "cannot use input" : g.note) << "\n";
   return g;
 }
 
-static int cmd_info(const char* path) {
+static int cmd_info(int argc, char** argv) {
+  const char* path = argv[2];
   GamePackage g = resolve_or_explain(path);
   std::cout << "Input:      " << path << " (" << to_string(g.kind) << ")\n";
   if (g.executable.empty()) return 2;
   std::cout << "Title:      " << g.title << "\nExecutable: " << g.executable.string() << "\n";
   Runtime rt;
+  rt.set_system_libs(system_libs_for(argc, argv));
   rt.load_executable(g.executable);
   const PeImage& img = rt.image();
   std::printf("Image base: 0x%llx   Entry: 0x%llx   Size: 0x%x\n",
@@ -93,6 +126,7 @@ static int cmd_info(const char* path) {
   for (const auto& s : img.sections)
     std::printf("  %-8s va=0x%08x vsize=0x%08x raw=0x%08x\n", s.name.c_str(), s.virtual_address,
                 s.virtual_size, s.raw_size);
+  rt.loader().print_report(std::cout);
   rt.kernel().print_report(std::cout);
   return 0;
 }
@@ -104,6 +138,7 @@ static int cmd_run(int argc, char** argv) {
 
   Runtime rt;
   rt.kernel().verbose = has_flag(argc, argv, "--verbose");
+  rt.set_system_libs(system_libs_for(argc, argv));
   rt.load_executable(g.executable);
 
   RunOptions opts;
@@ -128,6 +163,7 @@ static int cmd_run(int argc, char** argv) {
   }
 
   std::cout << "\n--- " << summarize(res, rt.kernel()) << "\n";
+  rt.loader().print_report(std::cout);
   rt.kernel().print_report(std::cout);
   return res.last == StepResult::Fault ? 3 : 0;
 }
@@ -156,6 +192,7 @@ struct GuiSession {
       RunResult r = rt->run(RunOptions{});
       std::string summary = summarize(r, rt->kernel());
       std::cout << "--- " << summary << "\n";
+      rt->loader().print_report(std::cout);
       rt->kernel().print_report(std::cout);
       running = false;
       display_post_status(title + "\n" + summary, true);
@@ -177,6 +214,7 @@ static int cmd_gui(int argc, char** argv) {
     GamePackage g = resolve_game(path);
     if (g.executable.empty()) return g.note.empty() ? "This isn't a game Sable can open." : g.note;
     auto rt = std::make_unique<Runtime>();
+    rt->set_system_libs(settings::get(settings::kSystemLibs));
     try {
       rt->load_executable(g.executable);
     } catch (const std::exception& e) {
@@ -185,6 +223,13 @@ static int cmd_gui(int argc, char** argv) {
     session.start(std::move(rt), g.title);
     return "";
   };
+  hooks.set_system_libs = [&](const std::string& dir) -> std::string {
+    if (!std::filesystem::is_directory(dir)) return "That isn't a folder.";
+    if (count_dlls(dir) == 0) return "No .dll files were found in that folder. Choose the folder that contains your console's system libraries.";
+    if (!settings::set(settings::kSystemLibs, dir)) return "Couldn't save the setting to " + settings::file().string();
+    return "";
+  };
+  hooks.system_libs_status = [] { return system_libs_status(); };
   hooks.run_demo = [&] {
     if (session.running) return;
     auto rt = std::make_unique<Runtime>();
@@ -210,7 +255,7 @@ int main(int argc, char** argv) {
       return 0;
     }
     if (cmd == "run" && argc >= 3) return cmd_run(argc, argv);
-    if (cmd == "info" && argc >= 3) return cmd_info(argv[2]);
+    if (cmd == "info" && argc >= 3) return cmd_info(argc, argv);
     if (cmd == "make-demo" && argc >= 3) {
       auto bytes = build_demo_pe(kDemoMessage, 0);
       std::ofstream out(argv[2], std::ios::binary);

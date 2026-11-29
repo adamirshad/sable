@@ -80,6 +80,7 @@ const std::unordered_map<std::string, HleFn>& table() {
 
 Kernel::Kernel(Memory& mem) : mem_(mem) {
   thunks_.push_back({"<sable>", "<return from entry point>", nullptr, 0});
+  thunks_.push_back({"<sable>", "<return from host call>", nullptr, 0});
 }
 
 bool Kernel::is_implemented(const std::string& name) { return table().count(name) != 0; }
@@ -96,6 +97,10 @@ bool Kernel::handle_trap(X64Interpreter& cpu) {
   const uint64_t idx = (s.rip - kThunkBase) / kThunkStride;
   if (idx == 0) {  // the entry point returned
     request_exit(static_cast<int>(s.gpr[RAX]));
+    return false;
+  }
+  if (idx == 1) {  // a host-initiated call (e.g. DllMain) returned
+    call_returned_ = true;
     return false;
   }
   if (idx >= thunks_.size()) {
@@ -118,7 +123,7 @@ bool Kernel::handle_trap(X64Interpreter& cpu) {
 
 size_t Kernel::missing_imports_called() const {
   size_t n = 0;
-  for (size_t k = 1; k < thunks_.size(); ++k)
+  for (size_t k = kFirstImportThunk; k < thunks_.size(); ++k)
     if (!thunks_[k].fn && thunks_[k].calls) ++n;
   return n;
 }
@@ -126,7 +131,7 @@ size_t Kernel::missing_imports_called() const {
 void Kernel::print_report(std::ostream& os) const {
   size_t implemented = 0, missing = 0;
   std::map<std::string, std::vector<const Thunk*>> by_dll;
-  for (size_t k = 1; k < thunks_.size(); ++k) {
+  for (size_t k = kFirstImportThunk; k < thunks_.size(); ++k) {
     (thunks_[k].fn ? implemented : missing)++;
     by_dll[thunks_[k].dll].push_back(&thunks_[k]);
   }

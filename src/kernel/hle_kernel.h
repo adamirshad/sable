@@ -27,7 +27,9 @@ class Kernel {
   static constexpr uint64_t kThunkBase = 0x7FFE0000;
   static constexpr uint64_t kThunkStride = 16;
   static constexpr uint64_t kMaxThunks = 8192;
-  static constexpr uint64_t kExitThunk = kThunkBase;  // return address of the entry point
+  static constexpr uint64_t kExitThunk = kThunkBase;                         // return address of the entry point
+  static constexpr uint64_t kCallReturnThunk = kThunkBase + kThunkStride;   // return address of host->guest calls
+  static constexpr size_t kFirstImportThunk = 2;
 
   explicit Kernel(Memory& mem);
 
@@ -42,6 +44,8 @@ class Kernel {
     exit_code_ = code;
   }
   bool exited() const { return exited_; }
+  bool call_returned() const { return call_returned_; }
+  void clear_call_returned() { call_returned_ = false; }
   int exit_code() const { return exit_code_; }
 
   Memory& memory() { return mem_; }
@@ -61,6 +65,7 @@ class Kernel {
   std::vector<Thunk> thunks_;
   std::vector<std::string> debug_output_;
   bool exited_ = false;
+  bool call_returned_ = false;
   int exit_code_ = 0;
 };
 

@@ -112,22 +112,81 @@ PeImage parse_pe(const std::vector<uint8_t>& f) {
       }
     }
   }
+  // Export directory (index 0)
+  if (ndirs > 0) {
+    const uint32_t exp_rva = rd<uint32_t>(f, opt + 112), exp_size = rd<uint32_t>(f, opt + 116);
+    if (exp_rva) {
+      const uint64_t ed = rva_to_off(img, exp_rva);
+      const uint32_t ord_base = rd<uint32_t>(f, ed + 16);
+      const uint32_t nfunc = rd<uint32_t>(f, ed + 20), nnames = rd<uint32_t>(f, ed + 24);
+      const uint32_t afunc = rd<uint32_t>(f, ed + 28), anames = rd<uint32_t>(f, ed + 32), aords = rd<uint32_t>(f, ed + 36);
+      if (nfunc > (1u << 20) || nnames > (1u << 20)) throw LoaderError("implausible export table");
+      std::vector<PeExport> by_index(nfunc);
+      const uint64_t fo = nfunc ? rva_to_off(img, afunc) : 0;
+      for (uint32_t k = 0; k < nfunc; ++k) {
+        PeExport& e = by_index[k];
+        e.rva = rd<uint32_t>(f, fo + 4ull * k);
+        e.ordinal = static_cast<uint16_t>(ord_base + k);
+        if (e.rva >= exp_rva && e.rva < exp_rva + exp_size) e.forwarder = rd_cstr(f, rva_to_off(img, e.rva));
+      }
+      if (nnames) {
+        const uint64_t no = rva_to_off(img, anames), oo = rva_to_off(img, aords);
+        for (uint32_t j = 0; j < nnames; ++j) {
+          const uint16_t idx = rd<uint16_t>(f, oo + 2ull * j);
+          if (idx < nfunc) by_index[idx].name = rd_cstr(f, rva_to_off(img, rd<uint32_t>(f, no + 4ull * j)));
+        }
+      }
+      for (auto& e : by_index)
+        if (e.rva) img.exports.push_back(std::move(e));
+    }
+  }
+
+  // Base relocations (index 5)
+  if (ndirs > 5) {
+    const uint32_t rel_rva = rd<uint32_t>(f, opt + 112 + 40), rel_size = rd<uint32_t>(f, opt + 112 + 44);
+    if (rel_rva && rel_size) {
+      const uint64_t ro = rva_to_off(img, rel_rva);
+      uint64_t cur = 0;
+      while (cur + 8 <= rel_size) {
+        const uint32_t page = rd<uint32_t>(f, ro + cur), bsize = rd<uint32_t>(f, ro + cur + 4);
+        if (bsize < 8 || cur + bsize > rel_size) throw LoaderError("corrupt relocation block");
+        for (uint32_t e = 0; e < (bsize - 8) / 2; ++e) {
+          const uint16_t v = rd<uint16_t>(f, ro + cur + 8 + 2ull * e);
+          const uint8_t type = v >> 12;
+          if (type) img.relocs.push_back({page + (v & 0xFFFu), type});
+        }
+        if (img.relocs.size() > (1u << 24)) throw LoaderError("implausible relocation count");
+        cur += bsize;
+      }
+    }
+  }
   return img;
 }
 
-void map_pe(const PeImage& img, const std::vector<uint8_t>& f, Memory& mem) {
-  // Images are placed at their preferred base, so base relocations are not
-  // needed yet. (Relocation support is on the roadmap for DLL loading.)
-  mem.map(img.image_base, img.size_of_image);
+void map_pe(const PeImage& img, const std::vector<uint8_t>& f, Memory& mem) { map_pe(img, f, mem, img.image_base); }
+
+void map_pe(const PeImage& img, const std::vector<uint8_t>& f, Memory& mem, uint64_t base) {
+  const int64_t delta = static_cast<int64_t>(base - img.image_base);
+  if (delta != 0 && img.relocs.empty())
+    throw LoaderError("image has no relocations and its preferred address is already in use");
+  mem.map(base, img.size_of_image);
   const size_t hdr = std::min<size_t>(img.size_of_headers, f.size());
-  mem.write(img.image_base, f.data(), hdr);
+  mem.write(base, f.data(), hdr);
   for (const auto& s : img.sections) {
     if (s.raw_offset >= f.size()) continue;
     size_t n = std::min<size_t>(s.raw_size, f.size() - s.raw_offset);
     if (s.virtual_size) n = std::min<size_t>(n, s.virtual_size);
     if (static_cast<uint64_t>(s.virtual_address) + n > img.size_of_image)
       throw LoaderError("section '" + s.name + "' extends past SizeOfImage");
-    mem.write(img.image_base + s.virtual_address, f.data() + s.raw_offset, n);
+    mem.write(base + s.virtual_address, f.data() + s.raw_offset, n);
+  }
+  if (delta == 0) return;
+  for (const auto& r : img.relocs) {
+    if (r.rva + 8ull > img.size_of_image) throw LoaderError("relocation outside image");
+    const uint64_t a = base + r.rva;
+    if (r.type == 10) mem.write<uint64_t>(a, mem.read<uint64_t>(a) + static_cast<uint64_t>(delta));         // DIR64
+    else if (r.type == 3) mem.write<uint32_t>(a, mem.read<uint32_t>(a) + static_cast<uint32_t>(delta));     // HIGHLOW
+    else throw LoaderError("unsupported relocation type " + std::to_string(r.type));
   }
 }
 

@@ -35,7 +35,8 @@ Games hit these within the first few thousand instructions:
 - [ ] Virtual memory (`VirtualAlloc`/`VirtualFree`/`VirtualProtect`), heaps
 - [ ] Threads, TLS, events/mutexes/semaphores, waits (many guest threads mapped onto host threads)
 - [ ] File I/O mapped onto the game folder
-- [ ] DLL loading (game-shipped DLLs) with base relocations
+- [x] DLL loading from the game folder and a user-chosen system libraries folder: exports, forwarders, base relocations, DllMain
+- [ ] TLS callbacks and static TLS for loaded DLLs; `GetModuleHandle`/`GetProcAddress`/`LoadLibrary` over loaded modules
 - [ ] GDK runtime (`XGameRuntime*`, `XUser*`, `XTaskQueue*`, `XGameSave*`) implemented from the public GDK documentation
 
 ## M4: GPU

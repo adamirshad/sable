@@ -20,6 +20,9 @@ struct LauncherHooks {
   // game started, or an error message to show the user.
   std::function<std::string(const std::string& path)> open_path;
   std::function<void()> run_demo;
+  // Saves the system libraries folder. Return "" on success or an error message.
+  std::function<std::string(const std::string& dir)> set_system_libs;
+  std::function<std::string()> system_libs_status;  // one line for the window
 };
 
 struct DisplayOptions {
