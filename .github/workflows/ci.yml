@@ -3,9 +3,13 @@ on: [push, pull_request]
 
 jobs:
   apple-silicon:
-    runs-on: macos-14  # arm64 (M1) runner
+    # macos-latest is GitHub's current Apple Silicon (arm64) image and tracks
+    # retirements of old macOS versions automatically.
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Confirm Apple Silicon runner
+        run: test "$(uname -m)" = arm64 && sw_vers
       - name: Build (CMake)
         run: cmake -B build && cmake --build build -j
       - name: Test
