@@ -20,6 +20,7 @@ add_library(sable_core STATIC
   src/core/memory.cpp
   src/core/runtime.cpp
   src/cpu/x64_interpreter.cpp
+  src/cpu/x64_simd.cpp
   src/loader/pe.cpp
   src/loader/game_package.cpp
   src/kernel/hle_kernel.cpp

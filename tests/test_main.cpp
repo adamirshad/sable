@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Minimal self-contained test runner (no external dependencies).
 #include <cstdio>
+#include <cstring>
 #include <functional>
 #include <string>
 #include <vector>
@@ -53,7 +54,36 @@ struct Guest {
     return r;
   }
   uint64_t& reg(int r) { return cpu.state().gpr[r]; }
+
+  // SIMD helpers
+  static constexpr uint64_t kData = kCode + 0x100;  // scratch data on the code page
+  template <class T> T lane(int r, int k) {
+    T v;
+    std::memcpy(&v, cpu.state().ymm[r].b + k * sizeof(T), sizeof(T));
+    return v;
+  }
+  template <class T> void set_lane(int r, int k, T v) {
+    std::memcpy(cpu.state().ymm[r].b + k * sizeof(T), &v, sizeof(T));
+  }
+  template <class T> void poke(uint64_t off, std::initializer_list<T> vals) {
+    for (T v : vals) {
+      mem.write<T>(kData + off, v);
+      off += sizeof(T);
+    }
+  }
+  template <class T> T peek(uint64_t off) { return mem.read<T>(kData + off); }
 };
+
+// mov rax, Guest::kData
+static std::vector<uint8_t> mov_rax_data() {
+  std::vector<uint8_t> c = {0x48, 0xB8};
+  for (int k = 0; k < 8; ++k) c.push_back(static_cast<uint8_t>(Guest::kData >> (k * 8)));
+  return c;
+}
+static std::vector<uint8_t> cat(std::vector<uint8_t> a, std::initializer_list<uint8_t> b) {
+  a.insert(a.end(), b);
+  return a;
+}
 
 TEST(memory_cross_page) {
   Memory m;
@@ -169,6 +199,129 @@ TEST(cpu_unimplemented_opcode_faults_cleanly) {
   CHECK(g.run() == StepResult::Fault);
   CHECK(g.cpu.state().rip == Guest::kCode);
   CHECK(g.cpu.last_error().find("ud2") != std::string::npos);
+}
+
+// ---------------------------------------------------------------- SIMD
+
+TEST(sse_packed_float_arith) {
+  Guest g(cat(mov_rax_data(), {0x0F, 0x10, 0x00,              // movups xmm0, [rax]
+                               0x0F, 0x10, 0x48, 0x10,        // movups xmm1, [rax+16]
+                               0x0F, 0x58, 0xC1,              // addps xmm0, xmm1
+                               0x0F, 0x59, 0xC1,              // mulps xmm0, xmm1
+                               0x0F, 0x11, 0x40, 0x20,        // movups [rax+32], xmm0
+                               0xF4}));
+  g.poke<float>(0, {1, 2, 3, 4, 10, 20, 30, 40});
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.peek<float>(32) == 110.0f);
+  CHECK(g.peek<float>(36) == 440.0f);
+  CHECK(g.peek<float>(40) == 990.0f);
+  CHECK(g.peek<float>(44) == 1760.0f);
+}
+
+TEST(sse2_scalar_double_convert_compare) {
+  Guest g(cat(mov_rax_data(), {0xF2, 0x0F, 0x10, 0x00,              // movsd xmm0, [rax]      2.5
+                               0xF2, 0x0F, 0x10, 0x48, 0x08,        // movsd xmm1, [rax+8]    4.0
+                               0xF2, 0x0F, 0x59, 0xC1,              // mulsd xmm0, xmm1       10.0
+                               0xF2, 0x48, 0x0F, 0x2C, 0xD8,        // cvttsd2si rbx, xmm0    10
+                               0xF2, 0x0F, 0x51, 0xD1,              // sqrtsd xmm2, xmm1      2.0
+                               0x66, 0x0F, 0x2F, 0xC1,              // comisd xmm0, xmm1      10 > 4
+                               0x0F, 0x97, 0xC1,                    // seta cl
+                               0xF2, 0x48, 0x0F, 0x2A, 0xDB,        // cvtsi2sd xmm3, rbx     10.0
+                               0x0F, 0x57, 0xE4,                    // xorps xmm4, xmm4
+                               0xF3, 0x0F, 0x5E, 0xE4,              // divss xmm4, xmm4       0/0
+                               0xF4}));
+  g.poke<double>(0, {2.5, 4.0});
+  g.reg(RCX) = 0;
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RBX) == 10);
+  CHECK(g.lane<double>(2, 0) == 2.0);
+  CHECK((g.reg(RCX) & 0xFF) == 1);
+  CHECK(g.lane<double>(3, 0) == 10.0);
+  CHECK(g.lane<uint32_t>(4, 0) == 0xFFC00000u);  // x86 default NaN, not the ARM one
+}
+
+TEST(sse2_integer_string_scan) {
+  Guest g(cat(mov_rax_data(), {0xF3, 0x0F, 0x6F, 0x00,              // movdqu xmm0, [rax]
+                               0x66, 0x0F, 0xEF, 0xC9,              // pxor xmm1, xmm1
+                               0x66, 0x0F, 0x74, 0xC8,              // pcmpeqb xmm1, xmm0
+                               0x66, 0x0F, 0xD7, 0xD1,              // pmovmskb edx, xmm1
+                               0x66, 0x0F, 0xFE, 0xC0,              // paddd xmm0, xmm0
+                               0x66, 0x0F, 0x70, 0xD8, 0x1B,        // pshufd xmm3, xmm0, 0x1B
+                               0x66, 0x0F, 0x73, 0xD8, 0x04,        // psrldq xmm0, 4
+                               0xF4}));
+  g.poke<uint8_t>(0, {'h', 'e', 'l', 'l', 'o', 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RDX) == 0xFFE0);
+  CHECK(g.lane<uint32_t>(3, 3) == 0x6C6C6568u * 2);
+  CHECK(g.lane<uint32_t>(0, 0) == 0xDEu);
+}
+
+TEST(avx_vex_256_and_upper_state) {
+  Guest g(cat(mov_rax_data(), {0xC5, 0xFC, 0x57, 0xC0,              // vxorps ymm0, ymm0, ymm0
+                               0xC4, 0xE2, 0x7D, 0x18, 0x08,        // vbroadcastss ymm1, [rax]
+                               0xC5, 0xF4, 0x58, 0xD1,              // vaddps ymm2, ymm1, ymm1
+                               0xC4, 0xE3, 0x7D, 0x19, 0xD3, 0x01,  // vextractf128 xmm3, ymm2, 1
+                               0x0F, 0x57, 0xD2,                    // xorps xmm2, xmm2 (legacy: keeps upper)
+                               0xC4, 0xE3, 0x7D, 0x19, 0xD4, 0x01,  // vextractf128 xmm4, ymm2, 1
+                               0xC5, 0xF8, 0x77,                    // vzeroupper
+                               0xF4}));
+  g.poke<float>(0, {1.5f});
+  CHECK(g.run() == StepResult::Halt);
+  bool ok3 = true, ok4 = true, zero2 = true, ok1 = true;
+  for (int k = 0; k < 4; ++k) {
+    ok3 &= g.lane<float>(3, k) == 3.0f;
+    ok4 &= g.lane<float>(4, k) == 3.0f;
+    ok1 &= g.lane<float>(1, k) == 1.5f && g.lane<uint32_t>(1, k + 4) == 0;
+  }
+  for (int k = 0; k < 8; ++k) zero2 &= g.lane<uint32_t>(2, k) == 0;
+  CHECK(ok3);
+  CHECK(ok4);    // legacy SSE write preserved bits 255:128
+  CHECK(zero2);  // ...until vzeroupper
+  CHECK(ok1);
+}
+
+TEST(ssse3_pshufb_palignr) {
+  Guest g({0x66, 0x0F, 0x38, 0x00, 0xC1,        // pshufb xmm0, xmm1
+           0x66, 0x0F, 0x3A, 0x0F, 0xC2, 0x04,  // palignr xmm0, xmm2, 4
+           0xF4});
+  for (int k = 0; k < 16; ++k) {
+    g.set_lane<uint8_t>(0, k, static_cast<uint8_t>(k));
+    g.set_lane<uint8_t>(1, k, static_cast<uint8_t>(k == 0 ? 0x80 : 15 - k));
+    g.set_lane<uint8_t>(2, k, static_cast<uint8_t>(16 + k));
+  }
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.lane<uint8_t>(0, 0) == 20);
+  CHECK(g.lane<uint8_t>(0, 11) == 31);
+  CHECK(g.lane<uint8_t>(0, 12) == 0);
+  CHECK(g.lane<uint8_t>(0, 13) == 14);
+}
+
+TEST(mxcsr_rounding_and_truncation) {
+  Guest g(cat(mov_rax_data(), {0x0F, 0xAE, 0x10,                    // ldmxcsr [rax]   (round down)
+                               0xF3, 0x0F, 0x2D, 0xC8,              // cvtss2si ecx, xmm0
+                               0xF3, 0x0F, 0x2C, 0xD8,              // cvttss2si ebx, xmm0
+                               0x0F, 0xAE, 0x58, 0x04,              // stmxcsr [rax+4]
+                               0xF4}));
+  g.poke<uint32_t>(0, {0x3F80});
+  g.set_lane<float>(0, 0, -2.5f);
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RCX) == 0xFFFFFFFDull);  // -3 (round toward -inf)
+  CHECK(g.reg(RBX) == 0xFFFFFFFEull);  // -2 (truncate)
+  CHECK(g.peek<uint32_t>(4) == 0x3F80u);
+}
+
+TEST(sse_conversion_out_of_range_is_indefinite) {
+  Guest g({0xF3, 0x0F, 0x2C, 0xC0,  // cvttss2si eax, xmm0
+           0xF4});
+  g.set_lane<float>(0, 0, 3e9f);
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RAX) == 0x80000000u);
+}
+
+TEST(simd_unimplemented_reports_encoding) {
+  Guest g({0x66, 0x0F, 0x38, 0xDC, 0xC1});  // aesenc - not implemented
+  CHECK(g.run() == StepResult::Fault);
+  CHECK(g.cpu.last_error().rfind("unimplemented opcode 66 0F 38 DC", 0) == 0);
 }
 
 TEST(pe_parse_demo) {

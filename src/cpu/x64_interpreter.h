@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Reference x86-64 interpreter (integer subset).
+// Reference x86-64 interpreter: integer core (x64_interpreter.cpp) plus
+// SSE/SSE2, common SSSE3/SSE4.1 and their AVX/AVX2 VEX forms (x64_simd.cpp).
 //
 // This is the correctness baseline: every instruction is decoded and executed
 // one at a time. A JIT (x86-64 -> ARM64) is planned on top of it and will be
@@ -16,12 +17,19 @@ namespace sable {
 
 enum Reg : int { RAX, RCX, RDX, RBX, RSP, RBP, RSI, RDI, R8, R9, R10, R11, R12, R13, R14, R15 };
 
+// One 256-bit YMM register; XMM is its low 128 bits.
+struct Vec256 {
+  alignas(32) uint8_t b[32]{};
+};
+
 struct CpuState {
   uint64_t gpr[16]{};
   uint64_t rip = 0;
   uint64_t rflags = 0x202;  // IF set, reserved bit 1 set
   uint64_t fs_base = 0;
   uint64_t gs_base = 0;  // Windows x64: GS points at the thread environment block (TEB)
+  Vec256 ymm[16]{};
+  uint32_t mxcsr = 0x1F80;  // all exceptions masked, round-to-nearest
 };
 
 enum class StepResult { Ok, Halt, Breakpoint, Fault };
@@ -60,6 +68,9 @@ class X64Interpreter {
 
   StepResult execute(Insn& i);
   StepResult execute_0f(Insn& i);
+  // map: 1 = 0F, 2 = 0F 38, 3 = 0F 3A. Handles legacy SSE and VEX encodings.
+  StepResult execute_simd(Insn& i, int map, uint8_t op);
+  void decode_vex(Insn& i, uint8_t first);
 
   uint8_t peek8(const Insn& i) const;
   uint8_t fetch8(Insn& i);

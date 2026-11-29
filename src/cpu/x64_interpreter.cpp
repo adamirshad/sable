@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "cpu/x64_interpreter.h"
 
+#include "cpu/x64_insn.h"
+
 #include <cstdio>
 
 namespace sable {
@@ -25,21 +27,7 @@ std::string hex(uint64_t v) {
 
 }  // namespace
 
-struct X64Interpreter::Insn {
-  uint64_t start = 0, pc = 0;
-  uint8_t rex = 0;
-  bool rex_w = false;
-  int rex_r = 0, rex_x = 0, rex_b = 0;
-  bool opsize16 = false, rep = false;
-  uint64_t seg_base = 0;
-  // ModRM
-  int reg = 0;     // reg field incl. REX.R
-  int reg_op = 0;  // raw 3-bit reg field (group opcode extension)
-  int rm = 0;      // register operand incl. REX.B when is_reg
-  bool is_reg = false;
-  uint64_t ea = 0;  // effective address (without segment base)
-  int osz() const { return rex_w ? 8 : (opsize16 ? 2 : 4); }
-};
+// Insn is defined in cpu/x64_insn.h (shared with x64_simd.cpp).
 
 // ---------------------------------------------------------------- fetch/decode
 
@@ -411,7 +399,7 @@ void X64Interpreter::string_op(Insn& i, uint8_t op, int sz) {
 
 void X64Interpreter::cpuid() {
   // Identify as an AMD Zen 2-family CPU (what the console's APU is based on).
-  // Feature bits are left clear until the matching instruction sets exist.
+  // Only instruction sets that are fully implemented are advertised.
   uint32_t leaf = static_cast<uint32_t>(s_.gpr[RAX]);
   uint32_t a = 0, b = 0, c = 0, d = 0;
   if (leaf == 0) {
@@ -421,6 +409,7 @@ void X64Interpreter::cpuid() {
     c = 0x444D4163;  // "cAMD"
   } else if (leaf == 1) {
     a = 0x00870F10;  // family 17h
+    d = (1u << 4) | (1u << 15) | (1u << 25) | (1u << 26);  // TSC, CMOV, SSE, SSE2
   }
   s_.gpr[RAX] = a;
   s_.gpr[RBX] = b;
@@ -459,8 +448,13 @@ StepResult X64Interpreter::execute(Insn& i) {
   // Legacy prefixes
   for (;;) {
     uint8_t p = peek8(i);
-    if (p == 0x66) i.opsize16 = true;
-    else if (p == 0xF3 || p == 0xF2) i.rep = true;
+    if (p == 0x66) {
+      i.opsize16 = true;
+      i.p66 = true;
+    } else if (p == 0xF3 || p == 0xF2) {
+      i.rep = true;
+      i.rep_pfx = p;
+    }
     else if (p == 0x64) i.seg_base = s_.fs_base;
     else if (p == 0x65) i.seg_base = s_.gs_base;
     else if (p == 0x2E || p == 0x36 || p == 0x3E || p == 0x26 || p == 0xF0) {
@@ -469,6 +463,10 @@ StepResult X64Interpreter::execute(Insn& i) {
     ++i.pc;
   }
   uint8_t op = fetch8(i);
+  if (op == 0xC4 || op == 0xC5) {  // VEX prefix (AVX). In 64-bit mode these are never LES/LDS.
+    decode_vex(i, op);
+    return execute_simd(i, i.vex_map, fetch8(i));
+  }
   if (op >= 0x40 && op <= 0x4F) {
     i.rex = op;
     i.rex_w = op & 8;
@@ -744,7 +742,11 @@ StepResult X64Interpreter::execute_0f(Insn& i) {
   }
   switch (op) {
     case 0x0B: throw CpuFault("#UD ud2");
-    case 0x0D: case 0x18: case 0x1F: decode_modrm(i, 0); return next();  // prefetch / nop r/m
+    case 0x38: return execute_simd(i, 2, fetch8(i));
+    case 0x3A: return execute_simd(i, 3, fetch8(i));
+    case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:
+      decode_modrm(i, 0);  // prefetch / hint nops (incl. endbr64)
+      return next();
     case 0x31: {  // rdtsc: guest-visible counter derived from retired instructions
       set_reg(i, RAX, 4, steps_);
       set_reg(i, RDX, 4, steps_ >> 32);
@@ -767,9 +769,7 @@ StepResult X64Interpreter::execute_0f(Insn& i) {
       return next();
     default: break;
   }
-  char msg[64];
-  std::snprintf(msg, sizeof msg, "unimplemented opcode 0x0F 0x%02X", op);
-  throw CpuFault(msg);
+  return execute_simd(i, 1, op);
 }
 
 }  // namespace sable

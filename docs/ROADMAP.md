@@ -12,7 +12,15 @@ Rough order. Each milestone ends with tests.
 
 ## M1: CPU completeness
 Games hit these within the first few thousand instructions:
-- [ ] **SSE/SSE2/SSE4 and AVX/AVX2** (XMM/YMM registers). This is the biggest gap.
+- [x] XMM/YMM registers, MXCSR, VEX (AVX) decoding
+- [x] SSE/SSE2: moves, float arithmetic, compares, conversions, shuffles, integer vector ops
+- [x] x86-exact float behaviour: NaN propagation, default NaN, MXCSR rounding, FTZ/DAZ, integer-indefinite
+- [x] Common SSSE3/SSE4.1: pshufb, palignr, ptest, pmovsx/zx, pmin/pmax, pmulld, round*, blend*, pextr/pinsr, insertps
+- [x] AVX/AVX2 encodings of all of the above, plus vzeroupper, broadcasts, vinsert/vextract128, vperm2*128, vpermd/ps, vpermil*, variable shifts
+- [ ] SSE3 (haddps, movshdup...), SSE4.2 string ops (pcmpistri), remaining SSE4.1 (dpps, mpsadbw...)
+- [ ] FMA3, BMI1/BMI2, remaining AVX2 (gathers, vpermq...), F16C
+- [ ] fxsave/xsave, MXCSR exception status flags
+- [ ] Advertise SSSE3/SSE4.1/AVX/AVX2 in CPUID once each set is complete (currently only SSE/SSE2)
 - [ ] x87 FPU (rare in x64, but CRT code uses it)
 - [ ] `bt/bts/btr`, `bsf/bsr`, `tzcnt/lzcnt/popcnt`, `bswap`, `cmpxchg`, `xadd`, `rcl/rcr`
 - [ ] Differential testing against real hardware (run the same snippets natively on x86 and compare)

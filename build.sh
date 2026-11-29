@@ -13,7 +13,7 @@ fi
 mkdir -p build/obj
 CXX="${CXX:-clang++}"
 CXXFLAGS="-std=c++20 -O2 -g -Wall -Wextra -arch arm64 -mmacosx-version-min=13.0 -Isrc"
-CORE="src/core/memory.cpp src/core/runtime.cpp src/cpu/x64_interpreter.cpp src/loader/pe.cpp \
+CORE="src/core/memory.cpp src/core/runtime.cpp src/cpu/x64_interpreter.cpp src/cpu/x64_simd.cpp src/loader/pe.cpp \
       src/loader/game_package.cpp src/kernel/hle_kernel.cpp src/tools/demo_pe.cpp"
 
 OBJS=()
