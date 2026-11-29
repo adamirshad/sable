@@ -32,6 +32,10 @@ struct KernelHost {
   std::function<uint64_t(const std::string& name)> module_handle;  // "" = main executable
   std::function<uint64_t(const std::string& name)> load_library;   // loads + runs DllMain; 0 if missing
   std::function<uint64_t(uint64_t module, const std::string& name)> proc_address;
+  // Image containing `pc`: returns false if none. Fills base and its .pdata table.
+  std::function<bool(uint64_t pc, uint64_t* base, uint64_t* pdata, uint32_t* pdata_size)> image_for_pc;
+  // Guest path -> host path ("" if outside the emulated file system). G:\ is the game folder.
+  std::function<std::string(const std::string& guest_path)> host_path;
   uint64_t teb = 0;
   std::string exe_name = "game.exe";
 };
@@ -79,6 +83,7 @@ class Kernel {
   std::vector<bool> fls_used;
   std::unordered_map<std::string, uint64_t> named_statics;  // lazily allocated guest globals
   bool output_at_line_start = true;
+  uint64_t next_handle = 0x1000;  // kernel object handles (events, mutexes...)
   uint64_t alloc_string(const std::string& s);      // NUL-terminated, on the guest heap
   uint64_t alloc_wstring(const std::string& s);     // UTF-16LE (ASCII input)
   std::string read_wstring(uint64_t addr, size_t max_len = 4096) const;

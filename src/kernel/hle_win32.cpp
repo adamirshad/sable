@@ -7,7 +7,9 @@
 // Threading is not emulated yet: everything runs on one guest thread, so
 // locks are no-ops and TLS/FLS have a single set of slots.
 #include <cstdlib>
+#include <algorithm>
 #include <cstring>
+#include <filesystem>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -475,6 +477,206 @@ uint64_t hle_BCryptGenRandom(Kernel& k, X64Interpreter& c) {
 
 uint64_t hle_AddVectoredExceptionHandler(Kernel&, X64Interpreter& c) { return arg(c, 1) ? arg(c, 1) : 1; }
 
+// ---------------------------------------------------------------- C locale
+
+// Classification table for the "C" locale, as returned by __pctype_func.
+// One extra leading entry so that index -1 (EOF) is valid, as in the CRT.
+uint64_t hle_pctype(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["pctype"];
+  if (!p) {
+    enum : uint16_t { U = 0x1, L = 0x2, D = 0x4, S = 0x8, P = 0x10, C = 0x20, B = 0x40, H = 0x80, A = 0x100 };
+    const uint64_t t = k.heap().alloc(257 * 2, true);
+    for (int ch = 0; ch < 256; ++ch) {
+      uint16_t f = 0;
+      if (ch < 0x20 || ch == 0x7F) f |= C;
+      if ((ch >= 9 && ch <= 13) || ch == ' ') f |= S;
+      if (ch == ' ' || ch == '\t') f |= B;
+      if (ch >= 'A' && ch <= 'Z') f |= U | A;
+      if (ch >= 'a' && ch <= 'z') f |= L | A;
+      if (ch >= '0' && ch <= '9') f |= D | H;
+      if ((ch >= 'A' && ch <= 'F') || (ch >= 'a' && ch <= 'f')) f |= H;
+      if (ch > 0x20 && ch < 0x7F && !(f & (U | L | D))) f |= P;
+      k.memory().write<uint16_t>(t + 2 + 2ull * ch, f);
+    }
+    p = t + 2;
+  }
+  return p;
+}
+
+uint64_t hle_setlocale(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["locale_C"];
+  if (!p) p = k.alloc_string("C");
+  return p;  // every request is answered with the "C" locale
+}
+uint64_t hle_wsetlocale(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["locale_wC"];
+  if (!p) p = k.alloc_wstring("C");
+  return p;
+}
+
+// struct lconv: 10 char*, 8 chars, then 10 wchar_t* (UCRT layout).
+uint64_t hle_localeconv(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["lconv"];
+  if (!p) {
+    auto& m = k.memory();
+    p = k.heap().alloc(0xA8, true);
+    const uint64_t dot = k.alloc_string("."), empty = k.alloc_string("");
+    const uint64_t wdot = k.alloc_wstring("."), wempty = k.alloc_wstring("");
+    for (int i = 0; i < 10; ++i) {
+      m.write<uint64_t>(p + 8ull * i, i == 0 ? dot : empty);
+      m.write<uint64_t>(p + 0x58 + 8ull * i, i == 0 ? wdot : wempty);
+    }
+    for (int i = 0; i < 8; ++i) m.write<uint8_t>(p + 0x50 + i, 127);  // CHAR_MAX: "not available"
+  }
+  return p;
+}
+
+uint64_t hle_lc_locale_name(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["lc_locale_name"];
+  if (!p) p = k.heap().alloc(6 * 8, true);  // all NULL: the "C" locale
+  return p;
+}
+
+uint64_t hle_mb_cur_max(Kernel&, X64Interpreter&) { return 1; }
+
+// ---------------------------------------------------------------- stdio
+
+// FILE objects for stdin/stdout/stderr (UCRT __crt_stdio_stream_data, 0x58 bytes each).
+uint64_t hle_acrt_iob_func(Kernel& k, X64Interpreter& c) {
+  auto& p = k.named_statics["iob"];
+  if (!p) {
+    p = k.heap().alloc(3 * 0x58, true);
+    for (int i = 0; i < 3; ++i) {
+      k.memory().write<int32_t>(p + 0x58ull * i + 0x14, i == 0 ? 0x1 : 0x2);  // _flags: read / write
+      k.memory().write<int32_t>(p + 0x58ull * i + 0x18, i);                    // _file
+    }
+  }
+  return p + 0x58 * std::min<uint64_t>(arg(c, 0) & 0xFFFFFFFF, 2);
+}
+
+// ---------------------------------------------------------------- kernel objects
+// Single guest thread: a wait could never be satisfied by another thread, so
+// waits report "signalled" immediately. Real threads are on the roadmap.
+
+uint64_t hle_new_handle(Kernel& k, X64Interpreter&) {
+  k.next_handle += 4;
+  return k.next_handle;
+}
+uint64_t hle_wait_signalled(Kernel&, X64Interpreter&) { return 0; }  // WAIT_OBJECT_0
+
+// ---------------------------------------------------------------- exception support
+
+// RtlCaptureContext(CONTEXT*): the caller's registers, as if it had just returned.
+uint64_t hle_RtlCaptureContext(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  const auto& s = c.state();
+  const uint64_t ctx = arg(c, 0);
+  std::vector<uint8_t> zeros(0x4D0, 0);
+  m.write(ctx, zeros.data(), zeros.size());
+  m.write<uint32_t>(ctx + 0x30, 0x10000B);  // ContextFlags: CONTEXT_FULL
+  m.write<uint32_t>(ctx + 0x34, s.mxcsr);
+  m.write<uint16_t>(ctx + 0x38, 0x33);      // SegCs
+  m.write<uint16_t>(ctx + 0x42, 0x2B);      // SegSs
+  m.write<uint32_t>(ctx + 0x44, static_cast<uint32_t>(s.rflags));
+  for (int r = 0; r < 16; ++r) m.write<uint64_t>(ctx + 0x78 + 8ull * r, s.gpr[r]);
+  const uint64_t ret = m.read<uint64_t>(s.gpr[RSP]);
+  m.write<uint64_t>(ctx + 0x78 + 8ull * RSP, s.gpr[RSP] + 8);
+  m.write<uint64_t>(ctx + 0xF8, ret);       // Rip
+  m.write<uint32_t>(ctx + 0x100 + 0x18, s.mxcsr);  // FltSave.MxCsr
+  for (int x = 0; x < 16; ++x) m.write(ctx + 0x1A0 + 16ull * x, s.ymm[x].b, 16);
+  return 0;
+}
+
+// RtlLookupFunctionEntry(pc, &image_base, history): binary search of the image's .pdata.
+uint64_t hle_RtlLookupFunctionEntry(Kernel& k, X64Interpreter& c) {
+  const uint64_t pc = arg(c, 0), base_out = arg(c, 1);
+  uint64_t base = 0, pdata = 0;
+  uint32_t size = 0;
+  if (!k.host.image_for_pc || !k.host.image_for_pc(pc, &base, &pdata, &size) || !pdata) return 0;
+  if (base_out) k.memory().write<uint64_t>(base_out, base);
+  const uint32_t rva = static_cast<uint32_t>(pc - base);
+  int64_t lo = 0, hi = static_cast<int64_t>(size / 12) - 1;
+  while (lo <= hi) {
+    const int64_t mid = (lo + hi) / 2;
+    const uint64_t e = pdata + 12ull * mid;
+    const uint32_t begin = k.memory().read<uint32_t>(e), end = k.memory().read<uint32_t>(e + 4);
+    if (rva < begin) hi = mid - 1;
+    else if (rva >= end) lo = mid + 1;
+    else return e;
+  }
+  return 0;  // leaf function: no unwind data
+}
+
+uint64_t hle_winmain_cmdline(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["winmain_cmdline"];
+  if (!p) p = k.alloc_string("");  // no arguments after the program name
+  return p;
+}
+
+// _get_stream_buffer_pointers(FILE*, char*** base, char*** ptr, int** count)
+uint64_t hle_get_stream_buffer_pointers(Kernel& k, X64Interpreter& c) {
+  const uint64_t f = arg(c, 0);
+  if (arg(c, 1)) k.memory().write<uint64_t>(arg(c, 1), f + 0x08);  // _base
+  if (arg(c, 2)) k.memory().write<uint64_t>(arg(c, 2), f + 0x00);  // _ptr
+  if (arg(c, 3)) k.memory().write<uint64_t>(arg(c, 3), f + 0x10);  // _cnt
+  return 0;
+}
+
+// wcscat_s(dst, size_in_chars, src)
+uint64_t hle_wcscat_s(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  const uint64_t dst = arg(c, 0), size = arg(c, 1), src = arg(c, 2);
+  if (!dst || !src || !size) return 22;  // EINVAL
+  uint64_t n = 0;
+  while (n < size && m.read<uint16_t>(dst + 2 * n)) ++n;
+  for (uint64_t i = 0;; ++i) {
+    if (n + i >= size) {
+      m.write<uint16_t>(dst, 0);
+      return 34;  // ERANGE
+    }
+    const uint16_t ch = m.read<uint16_t>(src + 2 * i);
+    m.write<uint16_t>(dst + 2 * (n + i), ch);
+    if (!ch) return 0;
+  }
+}
+
+// RtlPcToFileHeader(pc, &base): the image containing pc.
+uint64_t hle_RtlPcToFileHeader(Kernel& k, X64Interpreter& c) {
+  uint64_t base = 0, pdata = 0;
+  uint32_t size = 0;
+  if (!k.host.image_for_pc || !k.host.image_for_pc(arg(c, 0), &base, &pdata, &size)) base = 0;
+  if (arg(c, 1)) k.memory().write<uint64_t>(arg(c, 1), base);
+  return base;
+}
+
+// Registry: the guest sees an empty registry for now.
+uint64_t hle_reg_not_found(Kernel&, X64Interpreter&) { return 2; }  // ERROR_FILE_NOT_FOUND
+
+// File attributes for paths on the game drive (G:\ = the game folder); anything else "not found".
+uint64_t file_attributes(Kernel& k, X64Interpreter& c, bool wide) {
+  const std::string guest = wide ? k.read_wstring(arg(c, 0)) : k.memory().read_cstring(arg(c, 0));
+  const std::string host = k.host.host_path ? k.host.host_path(guest) : std::string{};
+  std::error_code ec;
+  if (!host.empty() && std::filesystem::exists(host, ec))
+    return std::filesystem::is_directory(host, ec) ? 0x10 : 0x80;  // DIRECTORY / NORMAL
+  set_last_error(k, 2);  // ERROR_FILE_NOT_FOUND
+  return 0xFFFFFFFFu;    // INVALID_FILE_ATTRIBUTES
+}
+uint64_t hle_GetFileAttributesW(Kernel& k, X64Interpreter& c) { return file_attributes(k, c, true); }
+uint64_t hle_GetFileAttributesA(Kernel& k, X64Interpreter& c) { return file_attributes(k, c, false); }
+uint64_t hle_CreateFile(Kernel& k, X64Interpreter&) {
+  set_last_error(k, 2);
+  return ~0ull;  // INVALID_HANDLE_VALUE
+}
+
+// ---------------------------------------------------------------- Xbox memory (xmem.dll)
+// XMemAlloc(size, attributes) / XMemFree(p, attributes) and the default variants.
+uint64_t hle_XMemAlloc(Kernel& k, X64Interpreter& c) { return k.heap().alloc(arg(c, 0), false); }
+uint64_t hle_XMemFree(Kernel& k, X64Interpreter& c) {
+  k.heap().free(arg(c, 0));
+  return 0;
+}
+
 uint64_t ret0(Kernel&, X64Interpreter&) { return 0; }
 uint64_t ret1(Kernel&, X64Interpreter&) { return 1; }
 
@@ -587,6 +789,54 @@ void register_win32_hle(std::unordered_map<std::string, HleFn>& t) {
   t["GetProcAddress"] = hle_GetProcAddress;
   t["GetModuleFileNameA"] = hle_GetModuleFileNameA;
   t["GetModuleFileNameW"] = hle_GetModuleFileNameW;
+
+  // C locale and stdio
+  t["__pctype_func"] = hle_pctype;
+  t["setlocale"] = hle_setlocale;
+  t["_wsetlocale"] = hle_wsetlocale;
+  t["localeconv"] = hle_localeconv;
+  t["___lc_locale_name_func"] = hle_lc_locale_name;
+  t["___mb_cur_max_func"] = hle_mb_cur_max;
+  for (const char* n : {"___lc_codepage_func", "___lc_collate_cp_func", "_lock_locales", "_unlock_locales"})
+    t[n] = ret0;
+  t["__acrt_iob_func"] = hle_acrt_iob_func;
+
+  // Kernel objects
+  for (const char* n : {"CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "CreateMutexA",
+                        "CreateMutexW", "CreateMutexExW", "CreateSemaphoreW", "CreateSemaphoreExW",
+                        "CreateWaitableTimerExW"})
+    t[n] = hle_new_handle;
+  for (const char* n : {"SetEvent", "ResetEvent", "ReleaseMutex", "ReleaseSemaphore", "CloseHandle", "SetWaitableTimer"})
+    t[n] = ret1;
+  for (const char* n : {"WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMultipleObjects",
+                        "WaitForMultipleObjectsEx"})
+    t[n] = hle_wait_signalled;
+
+  t["_get_narrow_winmain_command_line"] = hle_winmain_cmdline;
+  t["_get_stream_buffer_pointers"] = hle_get_stream_buffer_pointers;
+  t["wcscat_s"] = hle_wcscat_s;
+  t["RtlPcToFileHeader"] = hle_RtlPcToFileHeader;
+  for (const char* n : {"RegOpenKeyW", "RegOpenKeyExW", "RegOpenKeyExA", "RegQueryValueExW", "RegQueryValueExA",
+                        "RegGetValueW", "RegGetValueA"})
+    t[n] = hle_reg_not_found;
+  t["RegCloseKey"] = ret0;
+  t["GetFileAttributesW"] = hle_GetFileAttributesW;
+  t["GetFileAttributesA"] = hle_GetFileAttributesA;
+  for (const char* n : {"CreateFileW", "CreateFileA", "CreateFile2"}) t[n] = hle_CreateFile;
+
+  // Xbox memory: XMemVirtualAlloc has VirtualAlloc's leading arguments
+  t["XMemVirtualAlloc"] = hle_VirtualAlloc;
+  t["XMemVirtualFree"] = ret1;
+  t["XMemVirtualProtect"] = hle_VirtualProtect;
+  t["XMemAlloc"] = hle_XMemAlloc;
+  t["XMemAllocDefault"] = hle_XMemAlloc;
+  t["XMemFree"] = hle_XMemFree;
+  t["XMemFreeDefault"] = hle_XMemFree;
+  t["D3D12ConfigureVirtualMemoryX"] = ret0;  // S_OK: no GPU address-space limits to configure yet
+
+  // Exception support
+  t["RtlCaptureContext"] = hle_RtlCaptureContext;
+  t["RtlLookupFunctionEntry"] = hle_RtlLookupFunctionEntry;
 
   // Console
   t["GetStdHandle"] = hle_GetStdHandle;

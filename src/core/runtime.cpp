@@ -52,6 +52,27 @@ void Runtime::install_kernel_host() {
     run_new_dll_inits();
     return m->base;
   };
+  h.host_path = [this](const std::string& guest) -> std::string {
+    if (game_dir_.empty() || guest.size() < 3) return {};
+    if (std::tolower(static_cast<unsigned char>(guest[0])) != 'g' || guest[1] != ':' ||
+        (guest[2] != '\\' && guest[2] != '/'))
+      return {};
+    std::string rel = guest.substr(3);
+    for (auto& ch : rel)
+      if (ch == '\\') ch = '/';
+    if (rel.find("..") != std::string::npos) return {};  // stay inside the game folder
+    return (game_dir_ / rel).string();
+  };
+  h.image_for_pc = [this](uint64_t pc, uint64_t* base, uint64_t* pdata, uint32_t* size) {
+    for (const auto& m : loader_.modules())
+      if (pc >= m->base && pc < m->base + m->image.size_of_image) {
+        *base = m->base;
+        *pdata = m->image.pdata_rva ? m->base + m->image.pdata_rva : 0;
+        *size = m->image.pdata_size;
+        return true;
+      }
+    return false;
+  };
   h.proc_address = [this](uint64_t module, const std::string& name) -> uint64_t {
     uint64_t p = 0;
     if (module != kHleModuleHandle)
@@ -128,6 +149,7 @@ void Runtime::load_executable(const std::filesystem::path& exe) {
   if (!system_libs_.empty()) dirs.push_back(system_libs_);
   loader_.set_search_paths(dirs);
   kernel_.host.exe_name = exe.filename().string();
+  game_dir_ = exe.parent_path();
   load_image(file, exe.filename().string());
 }
 

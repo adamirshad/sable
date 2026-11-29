@@ -34,7 +34,12 @@ Games hit these within the first few thousand instructions:
 ## M3: OS layer
 - [x] Basic virtual memory (`VirtualAlloc`/`VirtualFree`/`VirtualProtect`) and heaps (no protection or release yet)
 - [ ] Threads, TLS, events/mutexes/semaphores, waits (many guest threads mapped onto host threads)
-- [ ] File I/O mapped onto the game folder
+- [x] C locale + stdio stream objects, kernel object handles (events/mutexes/semaphores; waits return signalled until threads exist), RtlCaptureContext, RtlLookupFunctionEntry, registry (empty)
+- [x] Lazy guest memory: reserved address space only uses host RAM when touched
+- [x] Xbox `XMemAlloc`/`XMemVirtualAlloc`
+- [ ] File I/O mapped onto the game folder (G:\ is mounted; only attribute queries so far)
+- [ ] **XGameRuntime** (`xgameruntime.dll`, the GDK runtime the game loads at start-up): `InitializeApiImpl`/`QueryApiImpl` and the interfaces behind XUser, XTaskQueue, XGameSave...
+- [ ] Exception dispatch and unwinding (`RtlVirtualUnwind`, `RaiseException`, C++ `throw`)
 - [x] DLL loading from the game folder and a user-chosen system libraries folder: exports, forwarders, base relocations, DllMain
 - [x] Static TLS (`thread_local`) and TLS callbacks for the executable and DLLs
 - [x] `GetModuleHandle` / `GetProcAddress` / `LoadLibrary` over loaded and emulated modules

@@ -4,6 +4,7 @@
 #include <array>
 #include <cstdint>
 #include <cstring>
+#include <map>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -21,6 +22,8 @@ class Memory {
   static constexpr uint64_t kPageSize = 0x1000;
 
   // Maps [addr, addr+size) as zero-filled read/write memory. Already-mapped pages are kept.
+  // Lazy: host memory for a page is only allocated when it is first touched,
+  // so games can reserve gigabytes of address space cheaply.
   void map(uint64_t addr, uint64_t size);
   bool is_mapped(uint64_t addr) const;
 
@@ -39,12 +42,14 @@ class Memory {
   }
 
   std::string read_cstring(uint64_t addr, size_t max_len = 4096) const;
-  size_t mapped_pages() const { return pages_.size(); }
+  size_t mapped_pages() const { return pages_.size(); }  // pages actually backed by host memory
 
  private:
   using Page = std::array<uint8_t, kPageSize>;
   uint8_t* page_ptr(uint64_t addr) const;  // throws MemoryFault if unmapped
-  std::unordered_map<uint64_t, std::unique_ptr<Page>> pages_;
+  bool in_reserved(uint64_t page) const;
+  mutable std::unordered_map<uint64_t, std::unique_ptr<Page>> pages_;
+  std::map<uint64_t, uint64_t> ranges_;  // start page -> end (exclusive), non-overlapping
 };
 
 }  // namespace sable

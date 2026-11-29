@@ -142,6 +142,10 @@ PeImage parse_pe(const std::vector<uint8_t>& f) {
   }
 
   if (ndirs > 9) img.tls_rva = rd<uint32_t>(f, opt + 112 + 72);  // TLS directory (index 9)
+  if (ndirs > 3) {                                                  // exception directory (index 3)
+    img.pdata_rva = rd<uint32_t>(f, opt + 112 + 24);
+    img.pdata_size = rd<uint32_t>(f, opt + 112 + 28);
+  }
 
   // Base relocations (index 5)
   if (ndirs > 5) {

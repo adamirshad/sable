@@ -70,6 +70,7 @@ class Runtime {
   ModuleLoader loader_{mem_, kernel_};
   PeImage image_;
   std::filesystem::path system_libs_;
+  std::filesystem::path game_dir_;  // mounted as G:\ for the guest
   void install_kernel_host();
   void run_new_dll_inits();
   void setup_static_tls(LoadedModule& m);

@@ -56,6 +56,7 @@ struct PeImage {
   std::vector<PeImport> imports;
   std::vector<PeExport> exports;
   std::vector<PeReloc> relocs;
+  uint32_t pdata_rva = 0, pdata_size = 0;  // RUNTIME_FUNCTION table (exception directory)
   uint32_t tls_rva = 0;  // IMAGE_TLS_DIRECTORY64, read from mapped memory (its pointers are relocated)
 };
 

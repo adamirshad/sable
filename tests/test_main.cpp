@@ -374,6 +374,10 @@ TEST(loader_two_folders_dll_exports_relocation_dllmain) {
   CHECK(rt.loader().native_imports() == 3);
   CHECK(rt.loader().modules().size() == 2);
   if (rt.loader().modules().size() == 2) CHECK(rt.loader().modules()[1]->base != 0x140000000ull);
+  // G:\ is the game folder for file checks.
+  CHECK(rt.kernel().host.host_path("G:\\game.exe") == (root / "game" / "game.exe").string());
+  CHECK(rt.kernel().host.host_path("C:\\Windows\\x.dll").empty());
+  CHECK(rt.kernel().host.host_path("G:\\..\\system\\TestLib.dll").empty());
 
   // Without the system folder the DLL isn't found: imports fall back to stubs.
   Runtime rt2;
@@ -527,6 +531,57 @@ TEST(loader_api_set_names) {
   CHECK(ModuleLoader::physical_dll_name("api-ms-win-core-synch-l1-2-0.dll").empty());
   CHECK(ModuleLoader::physical_dll_name("KERNEL32.dll").empty());
   CHECK(ModuleLoader::physical_dll_name("Bink2Scarlett.dll") == "bink2scarlett.dll");
+}
+
+// Calls one HLE function the way guest code would (call through its thunk).
+static uint64_t call_hle(Runtime& rt, const char* dll, const char* fn, std::vector<uint64_t> args = {}) {
+  const uint64_t thunk = rt.kernel().bind_import(dll, fn);
+  auto& s = rt.cpu().state();
+  static const Reg regs[] = {RCX, RDX, R8, R9};
+  for (size_t k = 0; k < args.size() && k < 4; ++k) s.gpr[regs[k]] = args[k];
+  rt.cpu().push64(0x140001000);
+  s.rip = thunk;
+  rt.cpu().step();
+  return s.gpr[RAX];
+}
+
+TEST(hle_c_locale_stdio_objects) {
+  Runtime rt;
+  rt.load_image(build_demo_pe("x", 0));
+  auto& m = rt.memory();
+  const char* crt = "api-ms-win-crt-locale-l1-1-0.dll";
+
+  const uint64_t ct = call_hle(rt, crt, "__pctype_func");
+  CHECK(ct != 0);
+  CHECK(m.read<uint16_t>(ct + 2 * 'A') == (0x1 | 0x80 | 0x100));   // upper | hex | alpha
+  CHECK(m.read<uint16_t>(ct + 2 * '7') == (0x4 | 0x80));           // digit | hex
+  CHECK(m.read<uint16_t>(ct + 2 * ' ') == (0x8 | 0x40));           // space | blank
+  CHECK(m.read<uint16_t>(ct + 2 * '!') == 0x10);                   // punct
+  CHECK(m.read<uint16_t>(ct - 2) == 0);                            // EOF (-1)
+  CHECK(m.read_cstring(call_hle(rt, crt, "setlocale", {0, 0})) == "C");
+  const uint64_t lc = call_hle(rt, crt, "localeconv");
+  CHECK(m.read_cstring(m.read<uint64_t>(lc)) == ".");
+
+  const uint64_t out = call_hle(rt, "api-ms-win-crt-stdio-l1-1-0.dll", "__acrt_iob_func", {1});
+  CHECK(m.read<int32_t>(out + 0x18) == 1);  // stdout's _file
+
+  const uint64_t ev = call_hle(rt, "kernel32.dll", "CreateEventW", {0, 1, 0, 0});
+  CHECK(ev != 0);
+  CHECK(call_hle(rt, "kernel32.dll", "CreateEventW", {0, 1, 0, 0}) != ev);
+  CHECK(call_hle(rt, "kernel32.dll", "WaitForSingleObject", {ev, 0xFFFFFFFF}) == 0);
+}
+
+TEST(hle_rtl_capture_context_and_function_lookup) {
+  Runtime rt;
+  rt.load_image(build_demo_pe("x", 0));
+  auto& m = rt.memory();
+  const uint64_t ctx = rt.kernel().heap().alloc(0x4D0, true);
+  rt.cpu().state().gpr[RBX] = 0x1234;
+  call_hle(rt, "kernel32.dll", "RtlCaptureContext", {ctx});
+  CHECK(m.read<uint64_t>(ctx + 0x78 + 8 * RBX) == 0x1234);
+  CHECK(m.read<uint64_t>(ctx + 0xF8) == 0x140001000);  // Rip = caller's return address
+  // The demo image has no .pdata: lookup must report "leaf function" (NULL), not crash.
+  CHECK(call_hle(rt, "kernel32.dll", "RtlLookupFunctionEntry", {0x140001000, ctx, 0}) == 0);
 }
 
 TEST(hle_get_system_time_as_filetime) {
