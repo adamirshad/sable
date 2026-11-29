@@ -18,7 +18,8 @@ Games hit these within the first few thousand instructions:
 - [x] Common SSSE3/SSE4.1: pshufb, palignr, ptest, pmovsx/zx, pmin/pmax, pmulld, round*, blend*, pextr/pinsr, insertps
 - [x] AVX/AVX2 encodings of all of the above, plus vzeroupper, broadcasts, vinsert/vextract128, vperm2*128, vpermd/ps, vpermil*, variable shifts
 - [ ] SSE3 (haddps, movshdup...), SSE4.2 string ops (pcmpistri), remaining SSE4.1 (dpps, mpsadbw...)
-- [ ] FMA3, BMI1/BMI2, remaining AVX2 (gathers, vpermq...), F16C
+- [x] FMA3 (all forms), BMI1/BMI2, F16C, vpermq/vpermpd, vpblendd
+- [ ] Remaining AVX2 (gathers, masked moves, vptest...)
 - [ ] fxsave/xsave, MXCSR exception status flags
 - [ ] Advertise SSSE3/SSE4.1/AVX/AVX2 in CPUID once each set is complete (currently only SSE/SSE2)
 - [ ] x87 FPU (rare in x64, but CRT code uses it)
@@ -38,7 +39,9 @@ Games hit these within the first few thousand instructions:
 - [x] Lazy guest memory: reserved address space only uses host RAM when touched
 - [x] Xbox `XMemAlloc`/`XMemVirtualAlloc`
 - [ ] File I/O mapped onto the game folder (G:\ is mounted; only attribute queries so far)
-- [ ] **XGameRuntime** (`xgameruntime.dll`, the GDK runtime the game loads at start-up): `InitializeApiImpl`/`QueryApiImpl` and the interfaces behind XUser, XTaskQueue, XGameSave...
+- [x] Emulated `xgameruntime.dll` loader entry points (`InitializeApiImplEx2`, `QueryApiImpl`, `XErrorReport`); every requested interface is logged in the run report
+- [ ] **GDK interfaces** behind `QueryApiImpl` (XUser, XTaskQueue, XGameSave...), in the order titles request them
+- [ ] **Threads**: `CreateThread` + real waits/events (titles start worker threads early)
 - [ ] Exception dispatch and unwinding (`RtlVirtualUnwind`, `RaiseException`, C++ `throw`)
 - [x] DLL loading from the game folder and a user-chosen system libraries folder: exports, forwarders, base relocations, DllMain
 - [x] Static TLS (`thread_local`) and TLS callbacks for the executable and DLLs

@@ -77,7 +77,7 @@ void Runtime::install_kernel_host() {
     uint64_t p = 0;
     if (module != kHleModuleHandle)
       if (LoadedModule* m = loader_.module_at(module)) p = loader_.export_address(*m, name);
-    if (!p && Kernel::is_implemented(name)) p = kernel_.bind_import("kernel32.dll", name);
+    if (!p && Kernel::is_implemented(name)) p = kernel_.bind_import("(GetProcAddress)", name);
     return p;
   };
 }

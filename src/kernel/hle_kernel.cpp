@@ -9,6 +9,7 @@
 namespace sable {
 
 void register_win32_hle(std::unordered_map<std::string, HleFn>& table);
+void register_gdk_hle(std::unordered_map<std::string, HleFn>& table);
 
 namespace {
 
@@ -78,6 +79,7 @@ const std::unordered_map<std::string, HleFn>& table() {
       {"Sleep", hle_return_zero},
     };
     register_win32_hle(m);  // hle_win32.cpp
+    register_gdk_hle(m);    // hle_gdk.cpp
     return m;
   }();
   return t;
@@ -166,6 +168,10 @@ void Kernel::print_report(std::ostream& os) const {
   }
   os << "Imports: " << (implemented + missing) << " bound, " << implemented << " implemented, "
      << missing << " missing\n";
+  if (!gdk_requests.empty()) {
+    os << "GDK runtime interfaces requested (not implemented yet): " << gdk_requests.size() << "\n";
+    for (const auto& [ids, n] : gdk_requests) os << "  " << ids << "  (" << n << "x)\n";
+  }
   for (const auto& [dll, list] : by_dll) {
     os << "  " << dll << "\n";
     for (const Thunk* t : list)

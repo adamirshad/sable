@@ -584,6 +584,26 @@ TEST(hle_rtl_capture_context_and_function_lookup) {
   CHECK(call_hle(rt, "kernel32.dll", "RtlLookupFunctionEntry", {0x140001000, ctx, 0}) == 0);
 }
 
+TEST(gdk_runtime_loader_entry_points) {
+  Runtime rt;
+  rt.load_image(build_demo_pe("x", 0));
+  auto& m = rt.memory();
+  const uint64_t name = rt.kernel().alloc_wstring("G:\\xgameruntime.dll");
+  const uint64_t h = call_hle(rt, "kernel32.dll", "LoadLibraryExW", {name, 0, 0});
+  CHECK(h == Runtime::kHleModuleHandle);
+  for (const char* fn : {"QueryApiImpl", "InitializeApiImplEx2", "UninitializeApiImpl", "XErrorReport"})
+    CHECK(call_hle(rt, "kernel32.dll", "GetProcAddress", {h, rt.kernel().alloc_string(fn)}) != 0);
+  CHECK(call_hle(rt, "xgameruntime.dll", "InitializeApiImplEx2", {0x633600002712ull, 0x65f400001eddull, 2, 0}) == 0);
+
+  const uint8_t guid[16] = {0x78, 0x56, 0x34, 0x12, 0xBC, 0x9A, 0xF0, 0xDE, 1, 2, 3, 4, 5, 6, 7, 8};
+  const uint64_t g = rt.kernel().heap().alloc(16, false), out = rt.kernel().heap().alloc(8, false);
+  m.write(g, guid, 16);
+  m.write<uint64_t>(out, 0xDEAD);
+  CHECK(call_hle(rt, "xgameruntime.dll", "QueryApiImpl", {g, g, out}) == 0x80040154u);
+  CHECK(m.read<uint64_t>(out) == 0);
+  CHECK(rt.kernel().gdk_requests.count("{12345678-9ABC-DEF0-0102-030405060708} {12345678-9ABC-DEF0-0102-030405060708}") == 1);
+}
+
 TEST(hle_get_system_time_as_filetime) {
   Runtime rt;
   rt.load_image(build_demo_pe("x", 0));
@@ -598,6 +618,29 @@ TEST(hle_get_system_time_as_filetime) {
   CHECK(ft > 133801920000000000ull);  // after 2025-01-01
   CHECK(ft < 157000000000000000ull);  // before ~2098
   CHECK(s.rip == 0x140001000);
+}
+
+TEST(cpu_bmi1_bmi2) {
+  Guest g({0xC4, 0xE2, 0x78, 0xF3, 0xDF,        // blsi eax, edi        (as seen in the game)
+           0xC4, 0xE2, 0x70, 0xF3, 0xCF,        // blsr ecx, edi
+           0xC4, 0x62, 0xC0, 0xF2, 0xC6,        // andn r8, rdi, rsi
+           0xC4, 0xE2, 0x48, 0xF5, 0xD7,        // bzhi edx, edi, esi   (n = 4)
+           0xC4, 0x62, 0xC3, 0xF5, 0xCE,        // pdep r9, rdi, rsi
+           0xC4, 0x62, 0xC2, 0xF5, 0xD6,        // pext r10, rdi, rsi
+           0xC4, 0x62, 0xC9, 0xF7, 0xDF,        // shlx r11, rdi, rsi
+           0xC4, 0x63, 0xFB, 0xF0, 0xE7, 0x04,  // rorx r12, rdi, 4
+           0xF4});
+  g.reg(RDI) = 0b101100;  // 44
+  g.reg(RSI) = 4;
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RAX) == 0b000100);                 // lowest set bit
+  CHECK(g.reg(RCX) == 0b101000);                 // lowest set bit cleared
+  CHECK(g.reg(R8) == (~44ull & 4));              // ~rdi & rsi = 0
+  CHECK(g.reg(RDX) == (44u & 0xF));              // keep bits [3:0]
+  CHECK(g.reg(R9) == 0);                         // deposit low bits of rdi(..100) into mask 0b100 -> bit0 of rdi=0
+  CHECK(g.reg(R10) == 1);                        // extract bit 2 of rdi (=1)
+  CHECK(g.reg(R11) == 44ull << 4);
+  CHECK(g.reg(R12) == ((44ull >> 4) | (44ull << 60)));
 }
 
 // ---------------------------------------------------------------- SIMD
@@ -677,6 +720,29 @@ TEST(avx_vex_256_and_upper_state) {
   CHECK(ok4);    // legacy SSE write preserved bits 255:128
   CHECK(zero2);  // ...until vzeroupper
   CHECK(ok1);
+}
+
+TEST(avx2_fma_vpermq_f16c) {
+  Guest g({0xC4, 0xE2, 0x71, 0xA8, 0xC2,        // vfmadd213ps xmm0, xmm1, xmm2   x0 = x1*x0 + x2
+           0xC4, 0xE2, 0xD9, 0xB9, 0xDC,        // vfmadd231sd xmm3, xmm4, xmm4   x3 = x4*x4 + x3
+           0xC4, 0xE3, 0xFD, 0x00, 0xED, 0x1B,  // vpermq ymm5, ymm5, 0x1B (reverse qwords)
+           0xC4, 0xE3, 0x79, 0x1D, 0xF6, 0x00,  // vcvtps2ph xmm6, xmm6, 0
+           0xC4, 0xE2, 0x79, 0x13, 0xFE,        // vcvtph2ps xmm7, xmm6
+           0xF4});
+  for (int k = 0; k < 4; ++k) {
+    g.set_lane<float>(0, k, 2.0f);
+    g.set_lane<float>(1, k, 3.0f);
+    g.set_lane<float>(2, k, 1.0f);
+    g.set_lane<float>(6, k, 1.5f + k);
+    g.set_lane<uint64_t>(5, k, 100 + k);
+  }
+  g.set_lane<double>(3, 0, 1.0);
+  g.set_lane<double>(4, 0, 2.0);
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.lane<float>(0, 0) == 7.0f && g.lane<float>(0, 3) == 7.0f);  // 3*2+1
+  CHECK(g.lane<double>(3, 0) == 5.0);                                   // 2*2+1
+  CHECK(g.lane<uint64_t>(5, 0) == 103 && g.lane<uint64_t>(5, 3) == 100);
+  CHECK(g.lane<float>(7, 0) == 1.5f && g.lane<float>(7, 3) == 4.5f);   // float -> half -> float
 }
 
 TEST(ssse3_pshufb_palignr) {

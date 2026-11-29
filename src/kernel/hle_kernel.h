@@ -11,6 +11,7 @@
 #pragma once
 #include <cstdint>
 #include <functional>
+#include <map>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -84,6 +85,9 @@ class Kernel {
   std::unordered_map<std::string, uint64_t> named_statics;  // lazily allocated guest globals
   bool output_at_line_start = true;
   uint64_t next_handle = 0x1000;  // kernel object handles (events, mutexes...)
+  // GDK runtime: interfaces the title asked QueryApiImpl for ("{provider} {interface}" -> count)
+  std::map<std::string, uint64_t> gdk_requests;
+  bool gdk_initialized = false;
   uint64_t alloc_string(const std::string& s);      // NUL-terminated, on the guest heap
   uint64_t alloc_wstring(const std::string& s);     // UTF-16LE (ASCII input)
   std::string read_wstring(uint64_t addr, size_t max_len = 4096) const;

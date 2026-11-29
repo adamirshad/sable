@@ -21,10 +21,12 @@ std::string lower(std::string s) {
 
 bool starts_with(const std::string& s, const char* p) { return s.rfind(p, 0) == 0; }
 
-// DLLs that talk to the OS kernel directly; Sable emulates these instead of loading them.
+// OS DLLs Sable emulates instead of loading: the Windows core, and the console's
+// own system components (GDK runtime, graphics/memory/audio drivers).
 const std::unordered_set<std::string>& core_os_dlls() {
   static const std::unordered_set<std::string> s = {
       "ntdll.dll", "kernel32.dll", "kernelbase.dll", "kernelx.dll", "user32.dll", "gdi32.dll", "win32u.dll",
+      "xgameruntime.dll", "d3d12_xs.dll", "xmem.dll", "xg_xs.dll", "xapu.dll", "chad.dll", "acphal.dll",
   };
   return s;
 }

@@ -10,8 +10,8 @@
 //
 // API-set names (api-ms-win-*, ext-ms-*) are virtual: api-ms-win-crt-* maps to
 // ucrtbase.dll when present; the rest go to HLE. Core OS DLLs (ntdll, kernel32,
-// kernelbase, kernelx, user32...) are never loaded from disk, because they
-// talk to the OS kernel directly; Sable emulates them instead.
+// kernelbase, kernelx, user32...) and console system components
+// (xgameruntime, d3d12_xs, xmem...) are never loaded from disk; Sable emulates them.
 #pragma once
 #include <filesystem>
 #include <memory>

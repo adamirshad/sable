@@ -844,9 +844,156 @@ StepResult X64Interpreter::execute_simd(Insn& i, int map, uint8_t op) {
     return unimpl();
   }
 
+  // ============================================================ BMI1 / BMI2 (VEX, general-purpose registers)
+  if (vex && ((map == 2 && op >= 0xF2 && op <= 0xF7) || (map == 3 && op == 0xF0))) {
+    const int sz = i.rex_w ? 8 : 4, bits = sz * 8;
+    const uint64_t m = sz == 8 ? ~0ull : 0xFFFFFFFFull;
+    auto zf_sf = [&](uint64_t r) {
+      set_flag(kZF, (r & m) == 0);
+      set_flag(kSF, (r >> (bits - 1)) & 1);
+      set_flag(kOF, false);
+    };
+    if (map == 3) {  // rorx (F2)
+      if (P != 0xF2) return unimpl();
+      decode_modrm(i, 1);
+      const uint64_t v = read_rm(i, sz);
+      const unsigned c = fetch8(i) & (bits - 1);
+      set_reg(i, i.reg, sz, c ? ((v >> c) | (v << (bits - c))) & m : v);
+      return next();
+    }
+    decode_modrm(i, 0);
+    const uint64_t src = read_rm(i, sz), vv = get_reg(i, i.vvvv, sz);
+    switch (op) {
+      case 0xF2: {  // andn: dst = ~vvvv & r/m
+        if (P != 0) return unimpl();
+        const uint64_t r = ~vv & src & m;
+        set_reg(i, i.reg, sz, r);
+        zf_sf(r);
+        set_flag(kCF, false);
+        return next();
+      }
+      case 0xF3: {  // group 17: blsr / blsmsk / blsi -> dst = vvvv
+        if (P != 0) return unimpl();
+        uint64_t r;
+        switch (i.reg_op) {
+          case 1: r = src & (src - 1); set_flag(kCF, src == 0); break;  // blsr
+          case 2: r = src ^ (src - 1); set_flag(kCF, src == 0); break;  // blsmsk
+          case 3: r = src & (0 - src); set_flag(kCF, src != 0); break;  // blsi
+          default: return unimpl();
+        }
+        r &= m;
+        set_reg(i, i.vvvv, sz, r);
+        zf_sf(r);
+        return next();
+      }
+      case 0xF5: {
+        if (P == 0) {  // bzhi: zero bits from index vvvv[7:0]
+          const unsigned n = vv & 0xFF;
+          const uint64_t r = n < static_cast<unsigned>(bits) ? src & ((1ull << n) - 1) : src;
+          set_reg(i, i.reg, sz, r);
+          zf_sf(r);
+          set_flag(kCF, n >= static_cast<unsigned>(bits));
+          return next();
+        }
+        uint64_t r = 0;
+        if (P == 0xF3) {  // pext: gather bits of vvvv selected by mask r/m
+          for (uint64_t mask = src, k = 0; mask; mask &= mask - 1, ++k)
+            if (vv & (mask & (0 - mask))) r |= 1ull << k;
+        } else if (P == 0xF2) {  // pdep: scatter low bits of vvvv into mask r/m
+          for (uint64_t mask = src, k = 0; mask; mask &= mask - 1, ++k)
+            if ((vv >> k) & 1) r |= mask & (0 - mask);
+        } else {
+          return unimpl();
+        }
+        set_reg(i, i.reg, sz, r & m);
+        return next();
+      }
+      case 0xF6: {  // mulx: rdx * r/m -> hi:reg, lo:vvvv (flags untouched)
+        if (P != 0xF2) return unimpl();
+        const uint64_t d = get_reg(i, RDX, sz);
+        uint64_t lo, hi;
+        if (sz == 8) {
+          const unsigned __int128 p = static_cast<unsigned __int128>(d) * src;
+          lo = static_cast<uint64_t>(p);
+          hi = static_cast<uint64_t>(p >> 64);
+        } else {
+          const uint64_t p = d * src;
+          lo = p & 0xFFFFFFFF;
+          hi = p >> 32;
+        }
+        set_reg(i, i.vvvv, sz, lo);
+        set_reg(i, i.reg, sz, hi);
+        return next();
+      }
+      case 0xF7: {
+        const unsigned c = vv & (bits - 1);
+        if (P == 0) {  // bextr: control in vvvv (start = [7:0], length = [15:8])
+          const unsigned start = vv & 0xFF, len = (vv >> 8) & 0xFF;
+          uint64_t r = start < static_cast<unsigned>(bits) ? src >> start : 0;
+          if (len < 64) r &= (1ull << len) - 1;
+          r &= m;
+          set_reg(i, i.reg, sz, r);
+          zf_sf(r);
+          set_flag(kCF, false);
+          return next();
+        }
+        uint64_t r;
+        if (P == 0x66) r = src << c;                                                              // shlx
+        else if (P == 0xF2) r = src >> c;                                                         // shrx
+        else r = static_cast<uint64_t>((sz == 8 ? static_cast<int64_t>(src)
+                                                : static_cast<int64_t>(static_cast<int32_t>(src))) >> c);  // sarx
+        set_reg(i, i.reg, sz, r & m);
+        return next();
+      }
+      default: return unimpl();
+    }
+  }
+
   // ============================================================ map 0F 38
   if (map == 2) {
     if (P != 0x66) return unimpl();
+    // FMA3: vf[n]m{add,sub,addsub,subadd}{132,213,231}{ps,pd,ss,sd}. Fused (one rounding), as on hardware.
+    if (vex && op >= 0x96 && op <= 0xBF && (op & 0xF) >= 6) {
+      decode_modrm(i, 0);
+      const int order = (op >> 4) == 0x9 ? 132 : (op >> 4) == 0xA ? 213 : 231;
+      const int kind = op & 0xF;  // 6 addsub, 7 subadd, 8/9 add, A/B sub, C/D nmadd, E/F nmsub (odd = scalar)
+      const bool scalar = kind >= 9 && (kind & 1);
+      auto run = [&](auto tag) {
+        using T = decltype(tag);
+        const int n = scalar ? 1 : W / static_cast<int>(sizeof(T));
+        Vec256 a = Y[i.reg], b = Y[i.vvvv], c = load(scalar ? sizeof(T) : W);
+        Vec256 r = scalar ? a : Vec256{};
+        for (int k = 0; k < n; ++k) {
+          const T x = fp_in(lane<T>(a, k), fm), y = fp_in(lane<T>(b, k), fm), z = fp_in(lane<T>(c, k), fm);
+          T m1 = order == 132 ? x : y, m2 = order == 213 ? x : z, add = order == 132 ? y : order == 213 ? z : x;
+          bool negate_product = kind >= 0xC, subtract = false;
+          if (kind == 6) subtract = (k % 2) == 0;
+          else if (kind == 7) subtract = (k % 2) == 1;
+          else subtract = kind == 0xA || kind == 0xB || kind == 0xE || kind == 0xF;
+          if (negate_product) m1 = -m1;
+          T v = std::fma(m1, m2, subtract ? -add : add);
+          if (std::isnan(v) && !std::isnan(x) && !std::isnan(y) && !std::isnan(z)) v = default_nan<T>();
+          set_lane<T>(r, k, fp_out(v, fm));
+        }
+        put(i.reg, r, scalar ? 16 : W);
+      };
+      if (i.rex_w) run(double{});
+      else run(float{});
+      return next();
+    }
+    if (vex && op == 0x13) {  // vcvtph2ps (F16C)
+      decode_modrm(i, 0);
+      const int n = W / 4;
+      Vec256 s = load(n * 2), r;
+      for (int k = 0; k < n; ++k) {
+        const uint16_t h = lane<uint16_t>(s, k);
+        __fp16 hf;
+        std::memcpy(&hf, &h, 2);
+        set_lane<float>(r, k, static_cast<float>(hf));
+      }
+      put(i.reg, r, W);
+      return next();
+    }
     switch (op) {
       case 0x00: {  // pshufb
         decode_modrm(i, 0);
@@ -955,6 +1102,40 @@ StepResult X64Interpreter::execute_simd(Insn& i, int map, uint8_t op) {
   // ============================================================ map 0F 3A
   if (P != 0x66) return unimpl();
   switch (op) {
+    case 0x00: case 0x01: {  // vpermq / vpermpd (AVX2): any 64-bit lane from anywhere
+      if (!vex || !i.vex_l) return unimpl();
+      decode_modrm(i, 1);
+      Vec256 s = load(32), r;
+      const uint8_t imm = fetch8(i);
+      for (int k = 0; k < 4; ++k) set_lane<uint64_t>(r, k, lane<uint64_t>(s, (imm >> (2 * k)) & 3));
+      put(i.reg, r, 32);
+      return next();
+    }
+    case 0x02: {  // vpblendd (AVX2)
+      if (!vex) return unimpl();
+      decode_modrm(i, 1);
+      Vec256 a = src1(), b = load(W), r;
+      const uint8_t imm = fetch8(i);
+      for (int k = 0; k < W / 4; ++k) set_lane<uint32_t>(r, k, lane<uint32_t>((imm >> k) & 1 ? b : a, k));
+      put(i.reg, r, W);
+      return next();
+    }
+    case 0x1D: {  // vcvtps2ph (F16C): to half precision, round-to-nearest-even
+      if (!vex) return unimpl();
+      decode_modrm(i, 1);
+      fetch8(i);  // rounding control: only round-to-nearest is modelled
+      const int n = W / 4;
+      Vec256 r;
+      for (int k = 0; k < n; ++k) {
+        const __fp16 hf = static_cast<__fp16>(lane<float>(Y[i.reg], k));
+        uint16_t h;
+        std::memcpy(&h, &hf, 2);
+        set_lane<uint16_t>(r, k, h);
+      }
+      if (i.is_reg) put(i.rm, r, 16);
+      else mem_.write(addr(), r.b, n * 2);
+      return next();
+    }
     case 0x08: case 0x09: case 0x0A: case 0x0B: {  // roundps / roundpd / roundss / roundsd
       decode_modrm(i, 1);
       const bool scalar = op >= 0x0A, dbl = op & 1;
