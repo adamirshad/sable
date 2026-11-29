@@ -30,9 +30,15 @@ cd sable
 ./start.command
 ```
 
-`start.command` builds the executor the first time you run it. It then asks for your
-game: drag the game folder into the Terminal window and press Enter. Type `demo` instead
-to run the built-in test program, which checks that the whole pipeline works.
+`start.command` builds the executor the first time you run it, then opens the
+**Sable launcher window**. From there you can:
+
+- Click **Open Game…** (or press ⌘O) and pick your decrypted game folder or its `.exe` in the standard macOS file picker.
+- **Drag** a game folder or file onto the window.
+- Click **Run Demo** (⌘D) to run the built-in test program, which checks that the whole pipeline works.
+
+The window shows the result of each run. The full log, including the list of
+unimplemented system calls, goes to the Terminal window.
 
 You can also double-click `start.command` in Finder. The first time, right-click it and
 choose **Open** so Gatekeeper allows it.
@@ -41,9 +47,9 @@ choose **Open** so Gatekeeper allows it.
 
 | File | What it does |
 |---|---|
-| `start.command` | Double-click in Finder: finds or builds `sable`, picks the game, launches it |
+| `start.command` | Double-click in Finder: finds or builds `sable` and opens the launcher window. `./start.command <path>` runs a game directly. |
 | `start.sh` | Same as `start.command`, for running from Terminal |
-| `config/sable.ini` | `game_path=` to skip the prompt, `extra_args=` for executor flags |
+| `config/sable.ini` | `game_path=` to skip the window and always run one game, `extra_args=` for executor flags |
 
 macOS can't run Windows `.bat` files, so `start.command` is the Mac equivalent.
 The launchers find the **executor** in `bin/sable` first, then `build/sable`. To
@@ -52,6 +58,8 @@ ship a prebuilt release, put the binary in `bin/`.
 ## The executor (`sable`)
 
 ```
+sable                                # launcher window: pick a game folder or file
+sable gui  [--open <path|demo>]      # same, optionally opening a game right away
 sable run  <game-folder|game.exe> [--window] [--max-steps N] [--trace] [--verbose]
 sable info <game-folder|game.exe>    # executable, sections, imports, HLE coverage
 sable make-demo <out.exe>            # write a tiny test executable

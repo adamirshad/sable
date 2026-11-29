@@ -47,6 +47,7 @@ class Kernel {
   Memory& memory() { return mem_; }
   std::vector<std::string>& debug_output() { return debug_output_; }
   void print_report(std::ostream& os) const;
+  size_t missing_imports_called() const;  // distinct unimplemented imports the guest actually called
 
   bool verbose = false;
 

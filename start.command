@@ -1,7 +1,9 @@
 #!/bin/bash
 # SPDX-License-Identifier: GPL-3.0-or-later
-# Sable launcher for macOS. Double-click in Finder, or run: ./start.command [game-path]
-# Finds (or builds) the executor and starts the game you choose.
+# Sable launcher for macOS. Double-click in Finder, or run: ./start.command [game-path|demo]
+# Finds (or builds) the executor, then opens the launcher window where you pick
+# a game folder or file. Passing a path (or setting game_path in
+# config/sable.ini) skips the picker and runs that game directly.
 cd "$(dirname "$0")" || exit 1
 
 if [ "$(uname -s)" != "Darwin" ] || [ "$(uname -m)" != "arm64" ]; then
@@ -13,39 +15,33 @@ fi
 CONFIG="config/sable.ini"
 cfg() { [ -f "$CONFIG" ] && grep -E "^$1=" "$CONFIG" | head -1 | cut -d= -f2-; }
 
-# 1. Locate the executor
+# 1. Locate the executor (rebuild if any source is newer than the binary)
 EXE=""
 for candidate in ./bin/sable ./build/sable; do
   if [ -x "$candidate" ]; then EXE="$candidate"; break; fi
 done
+if [ "$EXE" = "./build/sable" ] && [ -n "$(find src tests -newer build/sable -type f 2>/dev/null | head -1)" ]; then
+  EXE=""
+fi
 if [ -z "$EXE" ]; then
-  echo "Executor not found - building it now..."
+  echo "Building Sable..."
   ./build.sh || { echo "Build failed."; read -r -n1 -p "Press any key to close."; exit 1; }
   EXE=./build/sable
 fi
 
-# 2. Work out which game to run: argument > config > prompt
+# 2. Which game: argument > config > pick in the window
 GAME="$1"
 [ -z "$GAME" ] && GAME="$(cfg game_path)"
-if [ -z "$GAME" ]; then
-  echo
-  echo "Drag your game folder (or its .exe) into this window, then press Enter."
-  echo "Type 'demo' to run the built-in test program instead."
-  read -r -p "> " GAME
-fi
-# Clean up drag-and-drop paths: escaped spaces, surrounding quotes, trailing space
-GAME="$(printf '%s' "$GAME" | sed -e 's/\\ / /g' -e "s/^['\"]//" -e "s/['\"] *$//" -e 's/ *$//')"
 
+if [ -z "$GAME" ]; then
+  "$EXE" gui
+  exit $?
+fi
 if [ "$GAME" = "demo" ]; then
-  "$EXE" make-demo build/demo.exe >/dev/null && GAME="build/demo.exe"
+  "$EXE" gui --open demo
+  exit $?
 fi
 
-if [ -z "$GAME" ]; then
-  echo "No game selected."
-  exit 1
-fi
-
-# 3. Launch
 # shellcheck disable=SC2086  # extra_args is intentionally word-split
 "$EXE" run "$GAME" $(cfg extra_args)
 STATUS=$?

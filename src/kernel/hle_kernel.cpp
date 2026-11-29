@@ -104,6 +104,13 @@ bool Kernel::handle_trap(X64Interpreter& cpu) {
   return true;
 }
 
+size_t Kernel::missing_imports_called() const {
+  size_t n = 0;
+  for (size_t k = 1; k < thunks_.size(); ++k)
+    if (!thunks_[k].fn && thunks_[k].calls) ++n;
+  return n;
+}
+
 void Kernel::print_report(std::ostream& os) const {
   size_t implemented = 0, missing = 0;
   std::map<std::string, std::vector<const Thunk*>> by_dll;

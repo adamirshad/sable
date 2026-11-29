@@ -16,5 +16,7 @@ jobs:
         run: ctest --test-dir build --output-on-failure
       - name: Demo end-to-end
         run: ./build/sable make-demo demo.exe && ./build/sable run demo.exe
+      - name: Launcher window smoke test
+        run: ./build/sable gui --open demo --frames 120
       - name: Build (build.sh)
         run: ./build.sh
