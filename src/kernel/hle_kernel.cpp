@@ -1,0 +1,123 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+#include "kernel/hle_kernel.h"
+
+#include <chrono>
+#include <iostream>
+#include <map>
+#include <unordered_map>
+
+namespace sable {
+namespace {
+
+using Clock = std::chrono::steady_clock;
+const Clock::time_point g_boot = Clock::now();
+
+uint64_t arg(X64Interpreter& c, int n) {
+  static const Reg regs[] = {RCX, RDX, R8, R9};
+  return c.state().gpr[regs[n]];
+}
+
+// ---- Handlers. Add new ones here and register them in table() below. -------
+
+uint64_t hle_ExitProcess(Kernel& k, X64Interpreter& c) {
+  k.request_exit(static_cast<int>(arg(c, 0)));
+  return 0;
+}
+
+uint64_t hle_OutputDebugStringA(Kernel& k, X64Interpreter& c) {
+  std::string s = k.memory().read_cstring(arg(c, 0));
+  while (!s.empty() && (s.back() == '\n' || s.back() == '\r')) s.pop_back();
+  std::cout << "[guest] " << s << "\n";
+  k.debug_output().push_back(s);
+  return 0;
+}
+
+uint64_t hle_GetTickCount64(Kernel&, X64Interpreter&) {
+  return std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - g_boot).count();
+}
+
+uint64_t hle_QueryPerformanceCounter(Kernel& k, X64Interpreter& c) {
+  auto ticks = std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - g_boot).count() / 100;
+  k.memory().write<uint64_t>(arg(c, 0), static_cast<uint64_t>(ticks));
+  return 1;
+}
+
+uint64_t hle_QueryPerformanceFrequency(Kernel& k, X64Interpreter& c) {
+  k.memory().write<uint64_t>(arg(c, 0), 10'000'000);  // 100 ns units
+  return 1;
+}
+
+uint64_t hle_return_one(Kernel&, X64Interpreter&) { return 1; }
+uint64_t hle_return_zero(Kernel&, X64Interpreter&) { return 0; }
+
+const std::unordered_map<std::string, HleFn>& table() {
+  static const std::unordered_map<std::string, HleFn> t = {
+      {"ExitProcess", hle_ExitProcess},
+      {"OutputDebugStringA", hle_OutputDebugStringA},
+      {"GetTickCount64", hle_GetTickCount64},
+      {"QueryPerformanceCounter", hle_QueryPerformanceCounter},
+      {"QueryPerformanceFrequency", hle_QueryPerformanceFrequency},
+      {"GetCurrentThreadId", hle_return_one},
+      {"GetCurrentProcessId", hle_return_one},
+      {"Sleep", hle_return_zero},
+  };
+  return t;
+}
+
+}  // namespace
+
+Kernel::Kernel(Memory& mem) : mem_(mem) {
+  thunks_.push_back({"<sable>", "<return from entry point>", nullptr, 0});
+}
+
+bool Kernel::is_implemented(const std::string& name) { return table().count(name) != 0; }
+
+uint64_t Kernel::bind_import(const std::string& dll, const std::string& name) {
+  if (thunks_.size() >= kMaxThunks) throw std::runtime_error("too many imports");
+  auto it = table().find(name);
+  thunks_.push_back({dll, name, it == table().end() ? nullptr : it->second, 0});
+  return kThunkBase + (thunks_.size() - 1) * kThunkStride;
+}
+
+bool Kernel::handle_trap(X64Interpreter& cpu) {
+  auto& s = cpu.state();
+  const uint64_t idx = (s.rip - kThunkBase) / kThunkStride;
+  if (idx == 0) {  // the entry point returned
+    request_exit(static_cast<int>(s.gpr[RAX]));
+    return false;
+  }
+  if (idx >= thunks_.size()) {
+    std::cerr << "[hle] jump to unbound thunk slot " << idx << "\n";
+    return false;
+  }
+  Thunk& t = thunks_[idx];
+  ++t.calls;
+  if (verbose) std::cerr << "[hle] " << t.dll << "!" << t.name << "\n";
+  if (t.fn) {
+    s.gpr[RAX] = t.fn(*this, cpu);
+  } else {
+    if (t.calls == 1) std::cerr << "[hle] unimplemented: " << t.dll << "!" << t.name << " (returning 0)\n";
+    s.gpr[RAX] = 0;
+  }
+  if (exited_) return false;
+  s.rip = cpu.pop64();  // emulate the `ret` back into guest code
+  return true;
+}
+
+void Kernel::print_report(std::ostream& os) const {
+  size_t implemented = 0, missing = 0;
+  std::map<std::string, std::vector<const Thunk*>> by_dll;
+  for (size_t k = 1; k < thunks_.size(); ++k) {
+    (thunks_[k].fn ? implemented : missing)++;
+    by_dll[thunks_[k].dll].push_back(&thunks_[k]);
+  }
+  os << "Imports: " << (implemented + missing) << " bound, " << implemented << " implemented, "
+     << missing << " missing\n";
+  for (const auto& [dll, list] : by_dll) {
+    os << "  " << dll << "\n";
+    for (const Thunk* t : list)
+      os << "    " << (t->fn ? "[ok]   " : "[todo] ") << t->name << "  (called " << t->calls << "x)\n";
+  }
+}
+
+}  // namespace sable

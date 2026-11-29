@@ -1,0 +1,10 @@
+build/
+bin/
+*.o
+.DS_Store
+# Never commit game content or keys
+*.xvc
+*.xvd
+*.msixvc
+games/
+keys/

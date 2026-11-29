@@ -1,0 +1,16 @@
+name: CI
+on: [push, pull_request]
+
+jobs:
+  apple-silicon:
+    runs-on: macos-14  # arm64 (M1) runner
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build (CMake)
+        run: cmake -B build && cmake --build build -j
+      - name: Test
+        run: ctest --test-dir build --output-on-failure
+      - name: Demo end-to-end
+        run: ./build/sable make-demo demo.exe && ./build/sable run demo.exe
+      - name: Build (build.sh)
+        run: ./build.sh
