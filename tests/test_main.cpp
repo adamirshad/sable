@@ -208,6 +208,24 @@ TEST(cpu_unimplemented_opcode_faults_cleanly) {
   CHECK(g.cpu.last_error().find("ud2") != std::string::npos);
 }
 
+TEST(cpu_8_16_bit_mul_div) {
+  Guest g({0xB0, 0xC8,              // mov al, 200
+           0xB3, 0x03,              // mov bl, 3
+           0xF6, 0xE3,              // mul bl            ax = 600
+           0x66, 0x89, 0xC6,        // mov si, ax
+           0xB2, 0x07,              // mov dl, 7
+           0xF6, 0xF2,              // div dl            600/7: al=85, ah=5
+           0x66, 0xB8, 0xF6, 0xFF,  // mov ax, -10
+           0x66, 0x99,              // cwd
+           0x66, 0xB9, 0x03, 0x00,  // mov cx, 3
+           0x66, 0xF7, 0xF9,        // idiv cx           ax=-3, dx=-1
+           0xF4});
+  CHECK(g.run() == StepResult::Halt);
+  CHECK((g.reg(RSI) & 0xFFFF) == 600);
+  CHECK((g.reg(RAX) & 0xFFFF) == 0xFFFD);
+  CHECK((g.reg(RDX) & 0xFFFF) == 0xFFFF);
+}
+
 TEST(cpu_bit_test_family) {
   Guest g({0x0F, 0xBA, 0xE7, 0x14,        // bt edi, 20   (seen in real game startup)
            0x0F, 0x92, 0xC0,              // setc al
@@ -511,6 +529,143 @@ TEST(loader_static_tls_and_callbacks) {
   CHECK(r.exit_code == 22);
 }
 
+// ---- threads
+
+struct ThreadTestBuilder {
+  PeBuilder b{"threads.exe", 0x140000000, false};
+  explicit ThreadTestBuilder(std::initializer_list<const char*> fns) {
+    for (const char* f : fns) b.add_import("KERNEL32.dll", f);
+    b.finish_imports();
+  }
+  void call(const char* fn) {
+    b.emit({0xFF, 0x15});
+    b.rel32(b.iat(fn));
+  }
+  void lea_rcx(uint32_t rva) { b.emit({0x48, 0x8D, 0x0D}); b.rel32(rva); }
+  void lea_rdx(uint32_t rva) { b.emit({0x48, 0x8D, 0x15}); b.rel32(rva); }
+  void jcc8(uint8_t op, uint32_t target) {  // short jump back to an earlier label
+    b.emit({op, static_cast<uint8_t>(static_cast<int8_t>(target - (b.here() + 2)))});
+  }
+  RunResult run(Runtime& rt) {
+    rt.load_image(b.build(), "threads.exe");
+    RunResult r = rt.run({});
+    if (r.last == StepResult::Fault) std::printf("    %s\n", r.error.c_str());
+    return r;
+  }
+};
+
+// A worker thread increments a counter under a critical section (sleeping in
+// between), then signals an event; main waits for the event and the thread
+// handle, reads the thread's exit code, and exits with counter + code.
+TEST(threads_event_critsec_sleep_join) {
+  ThreadTestBuilder t({"CreateEventW", "InitializeCriticalSection", "EnterCriticalSection", "LeaveCriticalSection",
+                       "CreateThread", "WaitForSingleObject", "GetExitCodeThread", "SetEvent", "Sleep", "ExitProcess"});
+  auto& b = t.b;
+  const uint32_t ev = b.add_zeros(8), counter = b.add_zeros(4, 4), cs = b.add_zeros(40), code = b.add_zeros(4, 4);
+
+  const uint32_t worker = b.here();
+  b.emit({0x53, 0x48, 0x83, 0xEC, 0x20, 0xBB, 0x05, 0x00, 0x00, 0x00});  // push rbx; sub rsp,0x20; mov ebx,5
+  const uint32_t loop = b.here();
+  t.lea_rcx(cs); t.call("EnterCriticalSection");
+  b.emit({0xFF, 0x05}); b.rel32(counter);                                  // inc dword [counter]
+  t.lea_rcx(cs); t.call("LeaveCriticalSection");
+  b.emit({0xB9, 0x01, 0x00, 0x00, 0x00}); t.call("Sleep");                // Sleep(1)
+  b.emit({0xFF, 0xCB}); t.jcc8(0x75, loop);                               // dec ebx; jnz loop
+  b.emit({0x48, 0x8B, 0x0D}); b.rel32(ev); t.call("SetEvent");
+  b.emit({0xB8, 0x07, 0x00, 0x00, 0x00, 0x48, 0x83, 0xC4, 0x20, 0x5B, 0xC3});  // return 7
+
+  b.set_entry(b.here());
+  b.emit({0x48, 0x83, 0xEC, 0x38, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9});
+  t.call("CreateEventW");                                                  // auto-reset, unsignalled
+  b.emit({0x48, 0x89, 0x05}); b.rel32(ev);
+  t.lea_rcx(cs); t.call("InitializeCriticalSection");
+  b.emit({0x31, 0xC9, 0x31, 0xD2, 0x4C, 0x8D, 0x05}); b.rel32(worker);     // r8 = worker
+  b.emit({0x45, 0x31, 0xC9,
+          0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0,                       // flags = 0
+          0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0});                     // lpThreadId = NULL
+  t.call("CreateThread");
+  b.emit({0x49, 0x89, 0xC5});                                              // mov r13, rax
+  b.emit({0x48, 0x8B, 0x0D}); b.rel32(ev);
+  b.emit({0xBA, 0xFF, 0xFF, 0xFF, 0xFF}); t.call("WaitForSingleObject");  // event
+  b.emit({0x4C, 0x89, 0xE9, 0xBA, 0xFF, 0xFF, 0xFF, 0xFF}); t.call("WaitForSingleObject");  // thread
+  b.emit({0x4C, 0x89, 0xE9}); t.lea_rdx(code); t.call("GetExitCodeThread");
+  b.emit({0x8B, 0x0D}); b.rel32(counter);
+  b.emit({0x03, 0x0D}); b.rel32(code);
+  t.call("ExitProcess");
+  b.emit({0xF4});
+
+  Runtime rt;
+  RunResult r = t.run(rt);
+  CHECK(r.exited);
+  CHECK(r.exit_code == 12);  // 5 increments + exit code 7
+  CHECK(rt.kernel().threads_created == 1);
+}
+
+// Condition variable handshake under an SRW lock.
+TEST(threads_condition_variable_srw) {
+  ThreadTestBuilder t({"AcquireSRWLockExclusive", "ReleaseSRWLockExclusive", "SleepConditionVariableSRW",
+                       "WakeConditionVariable", "CreateThread", "ExitProcess"});
+  auto& b = t.b;
+  const uint32_t lock = b.add_zeros(8), cv = b.add_zeros(8), flag = b.add_zeros(4, 4);
+
+  const uint32_t worker = b.here();
+  b.emit({0x48, 0x83, 0xEC, 0x28});
+  t.lea_rcx(lock); t.call("AcquireSRWLockExclusive");
+  b.emit({0xC7, 0x05}); b.rel32(flag, 4); b.emit32(1);
+  t.lea_rcx(lock); t.call("ReleaseSRWLockExclusive");
+  t.lea_rcx(cv); t.call("WakeConditionVariable");
+  b.emit({0x31, 0xC0, 0x48, 0x83, 0xC4, 0x28, 0xC3});
+
+  b.set_entry(b.here());
+  b.emit({0x48, 0x83, 0xEC, 0x38});
+  t.lea_rcx(lock); t.call("AcquireSRWLockExclusive");
+  b.emit({0x31, 0xC9, 0x31, 0xD2, 0x4C, 0x8D, 0x05}); b.rel32(worker);
+  b.emit({0x45, 0x31, 0xC9, 0x48, 0xC7, 0x44, 0x24, 0x20, 0, 0, 0, 0, 0x48, 0xC7, 0x44, 0x24, 0x28, 0, 0, 0, 0});
+  t.call("CreateThread");
+  const uint32_t check = b.here();
+  b.emit({0x83, 0x3D}); b.rel32(flag, 1); b.emit({0x00});                 // cmp dword [flag], 0
+  const uint32_t jne_at = b.here();
+  b.emit({0x75, 0x00});                                                    // jne done (patched below)
+  t.lea_rcx(cv); t.lea_rdx(lock);
+  b.emit({0x41, 0xB8, 0xFF, 0xFF, 0xFF, 0xFF, 0x45, 0x31, 0xC9});          // INFINITE, flags 0
+  t.call("SleepConditionVariableSRW");
+  t.jcc8(0xEB, check);
+  const uint32_t done = b.here();
+  t.lea_rcx(lock); t.call("ReleaseSRWLockExclusive");
+  b.emit({0x8B, 0x0D}); b.rel32(flag);
+  b.emit({0x83, 0xC1, 0x0A}); t.call("ExitProcess");                      // flag + 10
+  b.emit({0xF4});
+  (void)jne_at;
+  (void)done;
+
+  // Patch the forward jne now that `done` is known.
+  std::vector<uint8_t> img = b.build();
+  const size_t off = 0x200 + (jne_at - PeBuilder::kTextRva) + 1;         // .text raw data starts at 0x200
+  img[off] = static_cast<uint8_t>(done - (jne_at + 2));
+  Runtime rt;
+  rt.load_image(img, "cv.exe");
+  RunResult r = rt.run({});
+  if (r.last == StepResult::Fault) std::printf("    %s\n", r.error.c_str());
+  CHECK(r.exited);
+  CHECK(r.exit_code == 11);
+}
+
+TEST(threads_deadlock_is_reported) {
+  ThreadTestBuilder t({"CreateEventW", "WaitForSingleObject", "ExitProcess"});
+  auto& b = t.b;
+  b.set_entry(b.here());
+  b.emit({0x48, 0x83, 0xEC, 0x28, 0x31, 0xC9, 0x31, 0xD2, 0x45, 0x31, 0xC0, 0x45, 0x31, 0xC9});
+  t.call("CreateEventW");
+  b.emit({0x48, 0x89, 0xC1, 0xBA, 0xFF, 0xFF, 0xFF, 0xFF});
+  t.call("WaitForSingleObject");  // nobody will ever set it
+  t.call("ExitProcess");
+  Runtime rt;
+  RunResult r = t.run(rt);
+  CHECK(r.deadlock);
+  CHECK(!r.exited);
+  CHECK(r.error.find("WaitForSingleObject") != std::string::npos);
+}
+
 TEST(guest_heap_reuse_and_realloc) {
   Memory m;
   GuestHeap h(m);
@@ -602,6 +757,23 @@ TEST(gdk_runtime_loader_entry_points) {
   CHECK(call_hle(rt, "xgameruntime.dll", "QueryApiImpl", {g, g, out}) == 0x80040154u);
   CHECK(m.read<uint64_t>(out) == 0);
   CHECK(rt.kernel().gdk_requests.count("{12345678-9ABC-DEF0-0102-030405060708} {12345678-9ABC-DEF0-0102-030405060708}") == 1);
+}
+
+TEST(hle_crt_math_uses_xmm_registers) {
+  Runtime rt;
+  rt.load_image(build_demo_pe("x", 0));
+  auto& y = rt.cpu().state().ymm;
+  auto setf = [&](int r, float v) { std::memcpy(y[r].b, &v, 4); };
+  auto getf = [&] { float v; std::memcpy(&v, y[0].b, 4); return v; };
+  setf(0, 2.0f);
+  setf(1, 10.0f);
+  call_hle(rt, "api-ms-win-crt-math-l1-1-0.dll", "powf");
+  CHECK(getf() == 1024.0f);
+  setf(0, 0.0f);
+  call_hle(rt, "api-ms-win-crt-math-l1-1-0.dll", "cosf");
+  CHECK(getf() == 1.0f);
+  setf(0, 2.5f);
+  CHECK(call_hle(rt, "api-ms-win-crt-math-l1-1-0.dll", "lroundf") == 3);
 }
 
 TEST(hle_get_system_time_as_filetime) {
@@ -743,6 +915,32 @@ TEST(avx2_fma_vpermq_f16c) {
   CHECK(g.lane<double>(3, 0) == 5.0);                                   // 2*2+1
   CHECK(g.lane<uint64_t>(5, 0) == 103 && g.lane<uint64_t>(5, 3) == 100);
   CHECK(g.lane<float>(7, 0) == 1.5f && g.lane<float>(7, 3) == 4.5f);   // float -> half -> float
+}
+
+TEST(sse3_ssse3_horizontal_ops) {
+  Guest g({0xC4, 0xC1, 0x3B, 0x7C, 0xC0,  // vhaddps xmm0, xmm8, xmm8   (as seen in the game)
+           0xF2, 0x0F, 0xD0, 0xCA,        // addsubps xmm1, xmm2
+           0xF3, 0x0F, 0x16, 0xDB,        // movshdup xmm3, xmm3
+           0x66, 0x0F, 0x38, 0x02, 0xE4,  // phaddd xmm4, xmm4
+           0x66, 0x0F, 0x38, 0x09, 0xEE,  // psignw xmm5, xmm6
+           0xF4});
+  for (int k = 0; k < 4; ++k) {
+    g.set_lane<float>(8, k, float(k + 1));     // 1 2 3 4
+    g.set_lane<float>(1, k, 10.0f);
+    g.set_lane<float>(2, k, 1.0f);
+    g.set_lane<float>(3, k, float(k));         // 0 1 2 3
+    g.set_lane<int32_t>(4, k, k + 1);          // 1 2 3 4
+  }
+  for (int k = 0; k < 8; ++k) {
+    g.set_lane<int16_t>(5, k, 5);
+    g.set_lane<int16_t>(6, k, static_cast<int16_t>(k % 3 - 1));  // -1 0 1 ...
+  }
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.lane<float>(0, 0) == 3.0f && g.lane<float>(0, 1) == 7.0f && g.lane<float>(0, 2) == 3.0f);
+  CHECK(g.lane<float>(1, 0) == 9.0f && g.lane<float>(1, 1) == 11.0f);
+  CHECK(g.lane<float>(3, 0) == 1.0f && g.lane<float>(3, 1) == 1.0f && g.lane<float>(3, 2) == 3.0f);
+  CHECK(g.lane<int32_t>(4, 0) == 3 && g.lane<int32_t>(4, 1) == 7 && g.lane<int32_t>(4, 2) == 3);
+  CHECK(g.lane<int16_t>(5, 0) == -5 && g.lane<int16_t>(5, 1) == 0 && g.lane<int16_t>(5, 2) == 5);
 }
 
 TEST(ssse3_pshufb_palignr) {

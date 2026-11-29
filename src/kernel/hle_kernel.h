@@ -20,6 +20,7 @@
 #include "core/memory.h"
 #include "cpu/x64_interpreter.h"
 #include "kernel/guest_heap.h"
+#include "kernel/threads.h"
 
 namespace sable {
 
@@ -48,7 +49,8 @@ class Kernel {
   static constexpr uint64_t kMaxThunks = 8192;
   static constexpr uint64_t kExitThunk = kThunkBase;                         // return address of the entry point
   static constexpr uint64_t kCallReturnThunk = kThunkBase + kThunkStride;   // return address of host->guest calls
-  static constexpr size_t kFirstImportThunk = 2;
+  static constexpr uint64_t kThreadExitThunk = kThunkBase + 2 * kThunkStride;  // return address of thread start routines
+  static constexpr size_t kFirstImportThunk = 3;
 
   explicit Kernel(Memory& mem);
 
@@ -77,11 +79,15 @@ class Kernel {
   // ---- state used by the HLE handlers
   KernelHost host;
   GuestHeap& heap() { return heap_; }
+  ThreadManager& threads() { return threads_; }
+  uint64_t current_teb() { return threads_.current() ? threads_.current()->teb : host.teb; }
+  std::vector<TlsTemplate> tls_templates;  // static TLS of every loaded module, by TLS index
+  int host_call_depth = 0;                 // >0 while the host is calling into the guest (DllMain...)
+  uint64_t threads_created = 0;
   uint64_t process_heap = 0x7FFD0000;  // pseudo handle returned by GetProcessHeap
   uint64_t argc_ptr = 0, argv_ptr = 0, env_ptr = 0, wenv_ptr = 0, commode_ptr = 0, wargv_ptr = 0;
   uint64_t tls_used = 0;              // bitmap of TlsAlloc slots (64)
-  std::vector<uint64_t> fls_slots;    // FlsAlloc values (single thread)
-  std::vector<bool> fls_used;
+  std::vector<bool> fls_used;        // FlsAlloc indices (values live per thread)
   std::unordered_map<std::string, uint64_t> named_statics;  // lazily allocated guest globals
   bool output_at_line_start = true;
   uint64_t next_handle = 0x1000;  // kernel object handles (events, mutexes...)
@@ -100,6 +106,7 @@ class Kernel {
   };
   Memory& mem_;
   GuestHeap heap_{mem_};
+  ThreadManager threads_{mem_, heap_};
   std::vector<Thunk> thunks_;
   std::vector<std::string> debug_output_;
   bool exited_ = false;

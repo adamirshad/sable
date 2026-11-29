@@ -70,6 +70,7 @@ static std::string summarize(const RunResult& r, const Kernel& k) {
   if (r.exited) s << "Exited with code " << r.exit_code;
   else if (r.hit_step_limit) s << "Stopped at the instruction limit";
   else if (r.stopped_by_host) s << "Stopped";
+  else if (r.deadlock) s << "All guest threads are blocked (deadlock)";
   else if (r.last == StepResult::Fault) s << "CPU fault: " << r.error;
   else if (r.last == StepResult::Breakpoint) s << "Hit an int3 breakpoint";
   else s << "CPU halted";

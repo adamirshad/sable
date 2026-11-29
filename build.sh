@@ -14,7 +14,7 @@ mkdir -p build/obj
 CXX="${CXX:-clang++}"
 CXXFLAGS="-std=c++20 -O2 -g -Wall -Wextra -arch arm64 -mmacosx-version-min=13.0 -Isrc"
 CORE="src/core/memory.cpp src/core/runtime.cpp src/core/module_loader.cpp src/core/settings.cpp src/cpu/x64_interpreter.cpp src/cpu/x64_simd.cpp src/loader/pe.cpp \
-      src/loader/game_package.cpp src/kernel/hle_kernel.cpp src/kernel/hle_win32.cpp src/kernel/hle_gdk.cpp src/kernel/guest_heap.cpp src/tools/demo_pe.cpp src/tools/pe_builder.cpp"
+      src/loader/game_package.cpp src/kernel/hle_kernel.cpp src/kernel/hle_win32.cpp src/kernel/hle_gdk.cpp src/kernel/hle_threads.cpp src/kernel/threads.cpp src/kernel/hle_crt_math.cpp src/kernel/guest_heap.cpp src/tools/demo_pe.cpp src/tools/pe_builder.cpp"
 
 OBJS=()
 for f in $CORE; do

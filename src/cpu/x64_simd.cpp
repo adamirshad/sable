@@ -382,7 +382,17 @@ StepResult X64Interpreter::execute_simd(Insn& i, int map, uint8_t op) {
           put(i.reg, r, W);
           return next();
         }
-        if (P == 0xF3) return unimpl();  // movsldup / movshdup
+        if (P == 0xF3) {  // movsldup (12) / movshdup (16): duplicate even / odd floats
+          Vec256 src = load(W), r;
+          const int odd = op == 0x16;
+          for (int k = 0; k < W / 8; ++k) {
+            const uint32_t v = lane<uint32_t>(src, 2 * k + odd);
+            set_lane<uint32_t>(r, 2 * k, v);
+            set_lane<uint32_t>(r, 2 * k + 1, v);
+          }
+          put(i.reg, r, W);
+          return next();
+        }
         Vec256 r = src1();
         uint64_t q = i.is_reg ? lane<uint64_t>(Y[i.rm], high ? 0 : 1) : mem_.read<uint64_t>(addr());
         set_lane<uint64_t>(r, high ? 1 : 0, q);
@@ -756,6 +766,67 @@ StepResult X64Interpreter::execute_simd(Insn& i, int map, uint8_t op) {
           default: return unimpl();                                         // fxsave/xsave family
         }
       }
+      case 0x52:
+      case 0x53: {  // rsqrtps/ss, rcpps/ss. Hardware gives ~12-bit approximations; Sable returns
+                    // the exact value (titles refine these with Newton-Raphson anyway).
+        if (P == 0x66 || P == 0xF2) return unimpl();
+        decode_modrm(i, 0);
+        auto approx = [&](float x) {
+          x = fp_in(x, fm);
+          return op == 0x52 ? 1.0f / std::sqrt(x) : 1.0f / x;
+        };
+        if (P == 0xF3) {
+          Vec256 r = src1();
+          set_lane<float>(r, 0, approx(lane<float>(load(4), 0)));
+          put(i.reg, r, 16);
+        } else {
+          Vec256 src = load(W), r;
+          for (int k = 0; k < W / 4; ++k) set_lane<float>(r, k, approx(lane<float>(src, k)));
+          put(i.reg, r, W);
+        }
+        return next();
+      }
+      case 0x7C:
+      case 0x7D: {  // haddps/haddpd, hsubps/hsubpd (SSE3)
+        if (P != 0x66 && P != 0xF2) return unimpl();
+        decode_modrm(i, 0);
+        Vec256 a = src1(), b = load(W), r;
+        const uint8_t aop = op == 0x7C ? 0x58 : 0x5C;
+        for (int L = 0; L < W / 16; ++L) {
+          if (P == 0x66) {
+            set_lane<double>(r, L * 2, fp_arith<double>(aop, lane<double>(a, L * 2), lane<double>(a, L * 2 + 1), fm));
+            set_lane<double>(r, L * 2 + 1, fp_arith<double>(aop, lane<double>(b, L * 2), lane<double>(b, L * 2 + 1), fm));
+          } else {
+            for (int k = 0; k < 2; ++k) {
+              set_lane<float>(r, L * 4 + k,
+                              fp_arith<float>(aop, lane<float>(a, L * 4 + 2 * k), lane<float>(a, L * 4 + 2 * k + 1), fm));
+              set_lane<float>(r, L * 4 + 2 + k,
+                              fp_arith<float>(aop, lane<float>(b, L * 4 + 2 * k), lane<float>(b, L * 4 + 2 * k + 1), fm));
+            }
+          }
+        }
+        put(i.reg, r, W);
+        return next();
+      }
+      case 0xD0: {  // addsubps (F2) / addsubpd (66): subtract in even lanes, add in odd lanes
+        if (P != 0x66 && P != 0xF2) return unimpl();
+        decode_modrm(i, 0);
+        Vec256 a = src1(), b = load(W), r;
+        if (P == 0x66)
+          for (int k = 0; k < W / 8; ++k)
+            set_lane<double>(r, k, fp_arith<double>(k & 1 ? 0x58 : 0x5C, lane<double>(a, k), lane<double>(b, k), fm));
+        else
+          for (int k = 0; k < W / 4; ++k)
+            set_lane<float>(r, k, fp_arith<float>(k & 1 ? 0x58 : 0x5C, lane<float>(a, k), lane<float>(b, k), fm));
+        put(i.reg, r, W);
+        return next();
+      }
+      case 0xF0:  // lddqu (F2): unaligned load
+        if (P != 0xF2) return unimpl();
+        decode_modrm(i, 0);
+        if (i.is_reg) return unimpl();
+        put(i.reg, load(W), W);
+        return next();
       case 0x77:  // vzeroupper / vzeroall (VEX), emms (legacy MMX)
         if (vex) {
           for (auto& y : s_.ymm) {
@@ -1006,6 +1077,42 @@ StepResult X64Interpreter::execute_simd(Insn& i, int map, uint8_t op) {
         put(i.reg, r, W);
         return next();
       }
+      case 0x01: case 0x02: case 0x03: case 0x05: case 0x06: case 0x07: {  // phadd/phsub w/d/sw
+        decode_modrm(i, 0);
+        Vec256 a = src1(), b = load(W), r;
+        const bool sub = op >= 0x05, sat = (op & 3) == 3;
+        auto hop = [&](auto tag) {
+          using T = decltype(tag);
+          const int n = 16 / sizeof(T);
+          for (int L = 0; L < W / 16; ++L)
+            for (int k = 0; k < n / 2; ++k)
+              for (int src = 0; src < 2; ++src) {
+                const Vec256& v = src ? b : a;
+                const int64_t x = lane<T>(v, L * n + 2 * k), y = lane<T>(v, L * n + 2 * k + 1);
+                const int64_t res = sub ? x - y : x + y;
+                set_lane<T>(r, L * n + src * n / 2 + k, sat ? saturate<T>(res) : static_cast<T>(res));
+              }
+        };
+        if (op == 0x02 || op == 0x06) hop(int32_t{});
+        else hop(int16_t{});
+        put(i.reg, r, W);
+        return next();
+      }
+      case 0x04: {  // pmaddubsw: unsigned bytes of dst * signed bytes of src, pairwise, saturated
+        decode_modrm(i, 0);
+        Vec256 a = src1(), b = load(W), r;
+        for (int k = 0; k < W / 2; ++k)
+          set_lane<int16_t>(r, k, saturate<int16_t>(int(a.b[2 * k]) * int(static_cast<int8_t>(b.b[2 * k])) +
+                                                    int(a.b[2 * k + 1]) * int(static_cast<int8_t>(b.b[2 * k + 1]))));
+        put(i.reg, r, W);
+        return next();
+      }
+      case 0x08: return int_op(int8_t{}, [](int a, int b) { return b < 0 ? -a : b == 0 ? 0 : a; });   // psignb
+      case 0x09: return int_op(int16_t{}, [](int a, int b) { return b < 0 ? -a : b == 0 ? 0 : a; });  // psignw
+      case 0x0A:
+        return int_op(int32_t{}, [](int64_t a, int64_t b) { return b < 0 ? -a : b == 0 ? 0 : a; });   // psignd
+      case 0x0B:  // pmulhrsw: rounded high half of signed 16-bit products
+        return int_op(int16_t{}, [](int a, int b) { return ((a * b >> 14) + 1) >> 1; });
       case 0x10:
       case 0x14:
       case 0x15: {  // pblendvb / blendvps / blendvpd (legacy: mask is XMM0)
@@ -1030,6 +1137,38 @@ StepResult X64Interpreter::execute_simd(Insn& i, int map, uint8_t op) {
           if (~x & y) c = false;
         }
         set_ptest_flags(z, c);
+        return next();
+      }
+      case 0x1A: case 0x5A: {  // vbroadcastf128 / vbroadcasti128
+        if (!vex || !i.vex_l) return unimpl();
+        decode_modrm(i, 0);
+        if (i.is_reg) return unimpl();
+        Vec256 r;
+        mem_.read(addr(), r.b, 16);
+        std::memcpy(r.b + 16, r.b, 16);
+        put(i.reg, r, 32);
+        return next();
+      }
+      case 0x2C: case 0x2D: case 0x8C: {  // vmaskmovps / vmaskmovpd / vpmaskmovd/q: masked load
+        if (!vex) return unimpl();
+        decode_modrm(i, 0);
+        if (i.is_reg) return unimpl();
+        const int es = (op == 0x2D || (op == 0x8C && i.rex_w)) ? 8 : 4;
+        const Vec256 mask = Y[i.vvvv];
+        Vec256 r;
+        for (int k = 0; k < W / es; ++k)
+          if (mask.b[k * es + es - 1] & 0x80) mem_.read(addr() + k * es, r.b + k * es, es);  // only touch selected lanes
+        put(i.reg, r, W);
+        return next();
+      }
+      case 0x2E: case 0x2F: case 0x8E: {  // masked store
+        if (!vex) return unimpl();
+        decode_modrm(i, 0);
+        if (i.is_reg) return unimpl();
+        const int es = (op == 0x2F || (op == 0x8E && i.rex_w)) ? 8 : 4;
+        const Vec256 mask = Y[i.vvvv];
+        for (int k = 0; k < W / es; ++k)
+          if (mask.b[k * es + es - 1] & 0x80) mem_.write(addr() + k * es, Y[i.reg].b + k * es, es);
         return next();
       }
       case 0x18: case 0x58: return vex ? broadcast(4) : unimpl();  // vbroadcastss / vpbroadcastd

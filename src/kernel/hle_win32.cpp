@@ -27,11 +27,11 @@ uint64_t arg(X64Interpreter& c, int n) {
   return c.memory().read<uint64_t>(c.state().gpr[RSP] + 8 + 8ull * n);
 }
 
-constexpr uint64_t kTebLastError = 0x68;
-constexpr uint64_t kTebTlsSlots = 0x1480;
-constexpr uint64_t kTebStackBase = 0x08, kTebStackLimit = 0x10;
+constexpr uint64_t kTebLastError = teb::kLastError;
+constexpr uint64_t kTebTlsSlots = teb::kTlsSlots;
+constexpr uint64_t kTebStackBase = teb::kStackBase, kTebStackLimit = teb::kStackLimit;
 
-void set_last_error(Kernel& k, uint32_t v) { k.memory().write<uint32_t>(k.host.teb + kTebLastError, v); }
+void set_last_error(Kernel& k, uint32_t v) { k.memory().write<uint32_t>(k.current_teb() + kTebLastError, v); }
 
 // ---------------------------------------------------------------- C runtime start-up
 
@@ -74,7 +74,8 @@ uint64_t hle_initterm(Kernel& k, X64Interpreter& c) {
   const uint64_t begin = arg(c, 0), end = arg(c, 1);
   for (uint64_t p = begin; p < end; p += 8) {
     const uint64_t fn = k.memory().read<uint64_t>(p);
-    if (fn && !k.host.call(fn, {}, nullptr)) break;
+    if (fn && !k.host.call(fn, {}, nullptr))  // logged by the host; keep running the other initialisers
+      continue;
   }
   return 0;
 }
@@ -183,16 +184,10 @@ uint64_t hle_strncmp(Kernel& k, X64Interpreter& c) {
 
 // ---------------------------------------------------------------- errors, locks, misc
 
-uint64_t hle_GetLastError(Kernel& k, X64Interpreter&) { return k.memory().read<uint32_t>(k.host.teb + kTebLastError); }
+uint64_t hle_GetLastError(Kernel& k, X64Interpreter&) { return k.memory().read<uint32_t>(k.current_teb() + kTebLastError); }
 uint64_t hle_SetLastError(Kernel& k, X64Interpreter& c) {
   set_last_error(k, static_cast<uint32_t>(arg(c, 0)));
   return 0;
-}
-
-uint64_t hle_InitializeCriticalSection(Kernel& k, X64Interpreter& c) {
-  const uint8_t zeros[40] = {};
-  if (arg(c, 0)) k.memory().write(arg(c, 0), zeros, sizeof zeros);
-  return 1;
 }
 
 uint64_t hle_InitializeSListHead(Kernel& k, X64Interpreter& c) {
@@ -264,8 +259,8 @@ uint64_t hle_GetSystemInfo(Kernel& k, X64Interpreter& c) {
 
 uint64_t hle_GetCurrentThreadStackLimits(Kernel& k, X64Interpreter& c) {
   auto& m = k.memory();
-  m.write<uint64_t>(arg(c, 0), m.read<uint64_t>(k.host.teb + kTebStackLimit));
-  m.write<uint64_t>(arg(c, 1), m.read<uint64_t>(k.host.teb + kTebStackBase));
+  m.write<uint64_t>(arg(c, 0), m.read<uint64_t>(k.current_teb() + kTebStackLimit));
+  m.write<uint64_t>(arg(c, 1), m.read<uint64_t>(k.current_teb() + kTebStackBase));
   return 0;
 }
 
@@ -293,7 +288,7 @@ uint64_t hle_TlsAlloc(Kernel& k, X64Interpreter&) {
   for (int i = 0; i < 64; ++i)
     if (!(k.tls_used & (1ull << i))) {
       k.tls_used |= 1ull << i;
-      k.memory().write<uint64_t>(k.host.teb + kTebTlsSlots + 8ull * i, 0);
+      k.memory().write<uint64_t>(k.current_teb() + kTebTlsSlots + 8ull * i, 0);
       return static_cast<uint64_t>(i);
     }
   return 0xFFFFFFFFu;  // TLS_OUT_OF_INDEXES
@@ -305,29 +300,36 @@ uint64_t hle_TlsFree(Kernel& k, X64Interpreter& c) {
 uint64_t hle_TlsGetValue(Kernel& k, X64Interpreter& c) {
   if (arg(c, 0) >= 64) return 0;
   set_last_error(k, 0);
-  return k.memory().read<uint64_t>(k.host.teb + kTebTlsSlots + 8 * arg(c, 0));
+  return k.memory().read<uint64_t>(k.current_teb() + kTebTlsSlots + 8 * arg(c, 0));
 }
 uint64_t hle_TlsSetValue(Kernel& k, X64Interpreter& c) {
   if (arg(c, 0) >= 64) return 0;
-  k.memory().write<uint64_t>(k.host.teb + kTebTlsSlots + 8 * arg(c, 0), arg(c, 1));
+  k.memory().write<uint64_t>(k.current_teb() + kTebTlsSlots + 8 * arg(c, 0), arg(c, 1));
   return 1;
 }
 
+std::vector<uint64_t>* fls_values(Kernel& k) {
+  GuestThread* t = k.threads().current();
+  if (!t) return nullptr;
+  if (t->fls.size() < k.fls_used.size()) t->fls.resize(k.fls_used.size(), 0);
+  return &t->fls;
+}
 uint64_t hle_FlsAlloc(Kernel& k, X64Interpreter&) {
-  k.fls_slots.push_back(0);
   k.fls_used.push_back(true);
-  return k.fls_slots.size() - 1;
+  return k.fls_used.size() - 1;
 }
 uint64_t hle_FlsFree(Kernel& k, X64Interpreter& c) {
   if (arg(c, 0) < k.fls_used.size()) k.fls_used[arg(c, 0)] = false;
   return 1;
 }
 uint64_t hle_FlsGetValue(Kernel& k, X64Interpreter& c) {
-  return arg(c, 0) < k.fls_slots.size() ? k.fls_slots[arg(c, 0)] : 0;
+  auto* v = fls_values(k);
+  return (v && arg(c, 0) < v->size()) ? (*v)[arg(c, 0)] : 0;
 }
 uint64_t hle_FlsSetValue(Kernel& k, X64Interpreter& c) {
-  if (arg(c, 0) >= k.fls_slots.size()) return 0;
-  k.fls_slots[arg(c, 0)] = arg(c, 1);
+  auto* v = fls_values(k);
+  if (!v || arg(c, 0) >= v->size()) return 0;
+  (*v)[arg(c, 0)] = arg(c, 1);
   return 1;
 }
 
@@ -554,16 +556,6 @@ uint64_t hle_acrt_iob_func(Kernel& k, X64Interpreter& c) {
   return p + 0x58 * std::min<uint64_t>(arg(c, 0) & 0xFFFFFFFF, 2);
 }
 
-// ---------------------------------------------------------------- kernel objects
-// Single guest thread: a wait could never be satisfied by another thread, so
-// waits report "signalled" immediately. Real threads are on the roadmap.
-
-uint64_t hle_new_handle(Kernel& k, X64Interpreter&) {
-  k.next_handle += 4;
-  return k.next_handle;
-}
-uint64_t hle_wait_signalled(Kernel&, X64Interpreter&) { return 0; }  // WAIT_OBJECT_0
-
 // ---------------------------------------------------------------- exception support
 
 // RtlCaptureContext(CONTEXT*): the caller's registers, as if it had just returned.
@@ -735,16 +727,7 @@ void register_win32_hle(std::unordered_map<std::string, HleFn>& t) {
   // Errors, synchronisation (single-threaded: locks always succeed)
   t["GetLastError"] = hle_GetLastError;
   t["SetLastError"] = hle_SetLastError;
-  t["InitializeCriticalSection"] = hle_InitializeCriticalSection;
-  t["InitializeCriticalSectionAndSpinCount"] = hle_InitializeCriticalSection;
-  t["InitializeCriticalSectionEx"] = hle_InitializeCriticalSection;
-  t["TryEnterCriticalSection"] = ret1;
-  t["TryAcquireSRWLockExclusive"] = ret1;
-  t["TryAcquireSRWLockShared"] = ret1;
-  for (const char* n : {"EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection", "InitializeSRWLock",
-                        "AcquireSRWLockExclusive", "AcquireSRWLockShared", "ReleaseSRWLockExclusive",
-                        "ReleaseSRWLockShared"})
-    t[n] = ret0;
+  // Critical sections, SRW locks, waits and threads: hle_threads.cpp
   t["InitializeSListHead"] = hle_InitializeSListHead;
   t["InterlockedPushEntrySList"] = hle_InterlockedPushEntrySList;
   t["InterlockedPopEntrySList"] = hle_InterlockedPopEntrySList;
@@ -800,17 +783,6 @@ void register_win32_hle(std::unordered_map<std::string, HleFn>& t) {
   for (const char* n : {"___lc_codepage_func", "___lc_collate_cp_func", "_lock_locales", "_unlock_locales"})
     t[n] = ret0;
   t["__acrt_iob_func"] = hle_acrt_iob_func;
-
-  // Kernel objects
-  for (const char* n : {"CreateEventA", "CreateEventW", "CreateEventExA", "CreateEventExW", "CreateMutexA",
-                        "CreateMutexW", "CreateMutexExW", "CreateSemaphoreW", "CreateSemaphoreExW",
-                        "CreateWaitableTimerExW"})
-    t[n] = hle_new_handle;
-  for (const char* n : {"SetEvent", "ResetEvent", "ReleaseMutex", "ReleaseSemaphore", "CloseHandle", "SetWaitableTimer"})
-    t[n] = ret1;
-  for (const char* n : {"WaitForSingleObject", "WaitForSingleObjectEx", "WaitForMultipleObjects",
-                        "WaitForMultipleObjectsEx"})
-    t[n] = hle_wait_signalled;
 
   t["_get_narrow_winmain_command_line"] = hle_winmain_cmdline;
   t["_get_stream_buffer_pointers"] = hle_get_stream_buffer_pointers;

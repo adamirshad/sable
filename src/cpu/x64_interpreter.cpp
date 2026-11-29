@@ -318,7 +318,52 @@ void X64Interpreter::group3(Insn& i, int sz) {
     }
     default: break;
   }
-  if (sz != 4 && sz != 8) throw CpuFault("unimplemented 8/16-bit mul/div");
+  if (sz == 1 || sz == 2) {  // 8-bit: AX = AL op src;  16-bit: DX:AX
+    const uint64_t src = read_rm(i, sz), m = size_mask(sz);
+    const int bits = sz * 8;
+    const uint64_t a = get_reg(i, RAX, sz), d = sz == 2 ? get_reg(i, RDX, 2) : 0;
+    auto put_pair = [&](uint64_t lo, uint64_t hi) {
+      if (sz == 1) set_reg(i, RAX, 2, (lo & 0xFF) | ((hi & 0xFF) << 8));
+      else {
+        set_reg(i, RAX, 2, lo);
+        set_reg(i, RDX, 2, hi);
+      }
+    };
+    switch (sub) {
+      case 4: {
+        const uint64_t p = a * src;
+        put_pair(p & m, (p >> bits) & m);
+        set_flag(kCF, (p >> bits) != 0);
+        set_flag(kOF, (p >> bits) != 0);
+        return;
+      }
+      case 5: {
+        const int64_t p = sext(a, sz) * sext(src, sz);
+        put_pair(static_cast<uint64_t>(p) & m, (static_cast<uint64_t>(p) >> bits) & m);
+        const bool of = p != sext(static_cast<uint64_t>(p) & m, sz);
+        set_flag(kCF, of);
+        set_flag(kOF, of);
+        return;
+      }
+      case 6: {
+        if (src == 0) throw CpuFault("#DE divide by zero");
+        const uint64_t n = sz == 1 ? get_reg(i, RAX, 2) : (d << 16) | a;
+        const uint64_t q = n / src;
+        if (q > m) throw CpuFault("#DE divide overflow");
+        put_pair(q, n % src);
+        return;
+      }
+      case 7: {
+        const int64_t dv = sext(src, sz);
+        if (dv == 0) throw CpuFault("#DE divide by zero");
+        const int64_t n = sz == 1 ? sext(get_reg(i, RAX, 2), 2) : static_cast<int32_t>((d << 16) | a);
+        const int64_t q = n / dv;
+        if (q > static_cast<int64_t>(m >> 1) || q < -static_cast<int64_t>(m >> 1) - 1) throw CpuFault("#DE divide overflow");
+        put_pair(static_cast<uint64_t>(q) & m, static_cast<uint64_t>(n % dv) & m);
+        return;
+      }
+    }
+  }
   const uint64_t src = read_rm(i, sz);
   uint64_t& rax = s_.gpr[RAX];
   uint64_t& rdx = s_.gpr[RDX];

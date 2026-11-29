@@ -102,6 +102,7 @@ void Runtime::setup_static_tls(LoadedModule& m) {
     mem_.write(block, bytes.data(), tmpl);
   }
   tls_blocks_.push_back(block);
+  kernel_.tls_templates.push_back({start, tmpl, zero_fill});  // new threads copy these
   if (index_va) mem_.write<uint32_t>(index_va, index);
 
   const uint64_t array = kernel_.heap().alloc(8 * tls_blocks_.size(), true);
@@ -169,6 +170,7 @@ void Runtime::load_image(const std::vector<uint8_t>& file, const std::string& na
   s = CpuState{};
   s.gs_base = kTebBase;
   s.gpr[RSP] = (kStackTop - 0x100) & ~0xFull;
+  kernel_.threads().create_main(kTebBase, kStackTop, kStackTop - kStackSize);
 
   setup_static_tls(main);  // the executable gets TLS index 0, as on Windows
   run_new_dll_inits();
@@ -193,7 +195,9 @@ bool Runtime::call_guest(uint64_t fn, const std::vector<uint64_t>& args, std::st
 
   StepResult r = StepResult::Ok;
   uint64_t n = 0;
+  ++kernel_.host_call_depth;
   while (r == StepResult::Ok && n++ < kMaxGuestCallSteps) r = cpu_.step();
+  --kernel_.host_call_depth;
   const bool ok = r == StepResult::Halt && kernel_.call_returned();
   if (!ok && err) {
     if (r == StepResult::Fault) *err = cpu_.last_error();
@@ -209,6 +213,7 @@ bool Runtime::call_guest(uint64_t fn, const std::vector<uint64_t>& args, std::st
 RunResult Runtime::run(const RunOptions& opts) {
   RunResult r;
   const uint64_t start = cpu_.steps();
+  uint64_t slice = 0;
   while (true) {
     if (stop_requested.load(std::memory_order_relaxed)) {
       r.stopped_by_host = true;
@@ -221,6 +226,24 @@ RunResult Runtime::run(const RunOptions& opts) {
     if (opts.trace) std::fprintf(stderr, "%016llx\n", static_cast<unsigned long long>(cpu_.state().rip));
     r.last = cpu_.step();
     if (r.last != StepResult::Ok) break;
+
+    // Thread switching: on a time slice, or when the running thread blocked/yielded/exited.
+    ThreadManager& tm = kernel_.threads();
+    if (tm.switch_requested || ++slice >= kTimeSlice) {
+      slice = 0;
+      const auto sched = tm.schedule(cpu_);
+      if (sched == ThreadManager::Sched::AllExited) {  // the process ends with its last thread
+        kernel_.request_exit(static_cast<int>(tm.last_exit_code));
+        r.last = StepResult::Halt;
+        break;
+      }
+      if (sched == ThreadManager::Sched::Deadlock) {
+        r.deadlock = true;
+        r.error = tm.describe();
+        r.last = StepResult::Halt;
+        break;
+      }
+    }
   }
   r.steps = cpu_.steps() - start;
   r.exited = kernel_.exited();

@@ -28,6 +28,7 @@ struct RunResult {
   int exit_code = 0;
   bool hit_step_limit = false;
   bool stopped_by_host = false;
+  bool deadlock = false;  // every guest thread is blocked with no timeout
   std::string error;
 };
 
@@ -35,8 +36,11 @@ class Runtime {
  public:
   static constexpr uint64_t kStackTop = 0x70000000;
   static constexpr uint64_t kStackSize = 1 << 20;
-  static constexpr uint64_t kTebBase = 0x6FFF0000;
+  // Main thread block: must stay clear of the main stack [kStackTop - kStackSize, kStackTop).
+  static constexpr uint64_t kTebBase = 0x6F000000;
+  static_assert(kTebBase + 0x2000 <= kStackTop - kStackSize, "TEB overlaps the main thread's stack");
   static constexpr uint64_t kMaxGuestCallSteps = 200'000'000;
+  static constexpr uint64_t kTimeSlice = 20'000;  // instructions per thread before switching
   static constexpr uint64_t kTebSize = 0x2000;  // includes the 64 TLS slots at +0x1480
 
   Runtime();

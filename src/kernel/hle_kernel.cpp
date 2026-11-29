@@ -10,6 +10,8 @@ namespace sable {
 
 void register_win32_hle(std::unordered_map<std::string, HleFn>& table);
 void register_gdk_hle(std::unordered_map<std::string, HleFn>& table);
+void register_thread_hle(std::unordered_map<std::string, HleFn>& table);
+void register_crt_math_hle(std::unordered_map<std::string, HleFn>& table);
 
 namespace {
 
@@ -62,7 +64,6 @@ uint64_t hle_GetSystemTimeAsFileTime(Kernel& k, X64Interpreter& c) {
 }
 
 uint64_t hle_return_one(Kernel&, X64Interpreter&) { return 1; }
-uint64_t hle_return_zero(Kernel&, X64Interpreter&) { return 0; }
 
 const std::unordered_map<std::string, HleFn>& table() {
   static const std::unordered_map<std::string, HleFn> t = [] {
@@ -74,12 +75,12 @@ const std::unordered_map<std::string, HleFn>& table() {
       {"GetSystemTimePreciseAsFileTime", hle_GetSystemTimeAsFileTime},
       {"QueryPerformanceCounter", hle_QueryPerformanceCounter},
       {"QueryPerformanceFrequency", hle_QueryPerformanceFrequency},
-      {"GetCurrentThreadId", hle_return_one},
       {"GetCurrentProcessId", hle_return_one},
-      {"Sleep", hle_return_zero},
     };
     register_win32_hle(m);  // hle_win32.cpp
     register_gdk_hle(m);    // hle_gdk.cpp
+    register_thread_hle(m); // hle_threads.cpp
+    register_crt_math_hle(m);  // hle_crt_math.cpp
     return m;
   }();
   return t;
@@ -90,6 +91,7 @@ const std::unordered_map<std::string, HleFn>& table() {
 Kernel::Kernel(Memory& mem) : mem_(mem) {
   thunks_.push_back({"<sable>", "<return from entry point>", nullptr, 0});
   thunks_.push_back({"<sable>", "<return from host call>", nullptr, 0});
+  thunks_.push_back({"<sable>", "<return from thread start routine>", nullptr, 0});
 }
 
 bool Kernel::is_implemented(const std::string& name) { return table().count(name) != 0; }
@@ -134,6 +136,10 @@ bool Kernel::handle_trap(X64Interpreter& cpu) {
     call_returned_ = true;
     return false;
   }
+  if (idx == 2) {  // a thread's start routine returned: its return value is the exit code
+    threads_.exit_current(static_cast<uint32_t>(s.gpr[RAX]));
+    return true;
+  }
   if (idx >= thunks_.size()) {
     std::cerr << "[hle] jump to unbound thunk slot " << idx << "\n";
     return false;
@@ -168,6 +174,7 @@ void Kernel::print_report(std::ostream& os) const {
   }
   os << "Imports: " << (implemented + missing) << " bound, " << implemented << " implemented, "
      << missing << " missing\n";
+  if (threads_created) os << "Threads: " << threads_created << " created\n" << threads_.describe();
   if (!gdk_requests.empty()) {
     os << "GDK runtime interfaces requested (not implemented yet): " << gdk_requests.size() << "\n";
     for (const auto& [ids, n] : gdk_requests) os << "  " << ids << "  (" << n << "x)\n";
