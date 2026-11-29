@@ -25,7 +25,7 @@ affiliated with or endorsed by Microsoft.
 Requirements: an Apple Silicon Mac on macOS 13+, plus the Xcode Command Line Tools (`xcode-select --install`).
 
 ```bash
-git clone https://github.com/<you>/sable.git
+git clone https://github.com/adamirshad/sable.git
 cd sable
 ./start.command
 ```
