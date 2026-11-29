@@ -201,6 +201,118 @@ TEST(cpu_unimplemented_opcode_faults_cleanly) {
   CHECK(g.cpu.last_error().find("ud2") != std::string::npos);
 }
 
+TEST(cpu_bit_test_family) {
+  Guest g({0x0F, 0xBA, 0xE7, 0x14,        // bt edi, 20   (seen in real game startup)
+           0x0F, 0x92, 0xC0,              // setc al
+           0x0F, 0xBA, 0xEB, 0x03,        // bts ebx, 3
+           0x0F, 0xBA, 0xF1, 0x00,        // btr ecx, 0
+           0x48, 0x0F, 0xA3, 0x16,        // bt [rsi], rdx  (bit 35 -> byte 4, bit 3)
+           0x0F, 0x92, 0xC4,              // setc ah
+           0xF4});
+  g.reg(RDI) = 1u << 20;
+  g.reg(RAX) = 0;
+  g.reg(RBX) = 0;
+  g.reg(RCX) = 0xFF;
+  g.reg(RDX) = 35;
+  g.reg(RSI) = Guest::kData;
+  g.poke<uint8_t>(4, {0x08});
+  CHECK(g.run() == StepResult::Halt);
+  CHECK((g.reg(RAX) & 0xFF) == 1);
+  CHECK(g.reg(RBX) == 8);
+  CHECK(g.reg(RCX) == 0xFE);
+  CHECK(((g.reg(RAX) >> 8) & 0xFF) == 1);
+}
+
+TEST(cpu_bit_scan_count_bswap) {
+  Guest g({0x48, 0x0F, 0xBC, 0xC3,        // bsf rax, rbx
+           0x48, 0x0F, 0xBD, 0xCB,        // bsr rcx, rbx
+           0xF3, 0x48, 0x0F, 0xBC, 0xD6,  // tzcnt rdx, rsi  (rsi = 0)
+           0xF3, 0x0F, 0xBD, 0xFB,        // lzcnt edi, ebx
+           0xF3, 0x48, 0x0F, 0xB8, 0xEB,  // popcnt rbp, rbx
+           0x49, 0x0F, 0xC8,              // bswap r8
+           0xF4});
+  g.reg(RBX) = 0x00F0000000000100ull;
+  g.reg(RSI) = 0;
+  g.reg(R8) = 0x0102030405060708ull;
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RAX) == 8);
+  CHECK(g.reg(RCX) == 55);
+  CHECK(g.reg(RDX) == 64);
+  CHECK(g.reg(RDI) == 23);
+  CHECK(g.reg(RBP) == 5);
+  CHECK(g.reg(R8) == 0x0807060504030201ull);
+}
+
+TEST(cpu_atomics_cmpxchg_xadd_16b) {
+  Guest g({0xF0, 0x48, 0x0F, 0xB1, 0x0E,        // lock cmpxchg [rsi], rcx
+           0x40, 0x0F, 0x94, 0xC7,              // setz dil
+           0xF0, 0x48, 0x0F, 0xC1, 0x56, 0x08,  // lock xadd [rsi+8], rdx
+           0xF0, 0x48, 0x0F, 0xC7, 0x4E, 0x10,  // lock cmpxchg16b [rsi+16]
+           0xF4});
+  g.reg(RSI) = Guest::kData;
+  g.reg(RAX) = 5;
+  g.reg(RCX) = 9;
+  g.reg(RDX) = 1;
+  g.reg(RBX) = 0x11;
+  g.reg(RDI) = 0;
+  g.poke<uint64_t>(0, {5, 100, 5, 100});
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.peek<uint64_t>(0) == 9);
+  CHECK((g.reg(RDI) & 0xFF) == 1);
+  CHECK(g.peek<uint64_t>(8) == 101);
+  CHECK(g.reg(RDX) == 100);
+  CHECK(g.peek<uint64_t>(16) == 0x11);
+  CHECK(g.peek<uint64_t>(24) == 9);
+}
+
+TEST(cpu_double_shifts_and_rcl) {
+  Guest g({0x48, 0x0F, 0xA4, 0xD8, 0x04,  // shld rax, rbx, 4
+           0x48, 0x0F, 0xAD, 0xD6,        // shrd rsi, rdx, cl
+           0xF9,                          // stc
+           0x48, 0xD1, 0xD7,              // rcl rdi, 1
+           0xF4});
+  g.reg(RAX) = 1;
+  g.reg(RBX) = 0xF000000000000000ull;
+  g.reg(RSI) = 0xFF;
+  g.reg(RDX) = 0xAB;
+  g.reg(RCX) = 8;
+  g.reg(RDI) = 0x8000000000000000ull;
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RAX) == 0x1F);
+  CHECK(g.reg(RSI) == 0xAB00000000000000ull);
+  CHECK(g.reg(RDI) == 1);
+  CHECK((g.cpu.state().rflags & 1) == 1);
+}
+
+TEST(cpu_repne_scasb_strlen) {
+  Guest g({0x48, 0x31, 0xC0,                          // xor rax, rax
+           0x48, 0xC7, 0xC1, 0xFF, 0xFF, 0xFF, 0xFF,  // mov rcx, -1
+           0xF2, 0xAE,                                // repne scasb
+           0x48, 0xF7, 0xD1,                          // not rcx
+           0x48, 0xFF, 0xC9,                          // dec rcx
+           0xF4});
+  g.reg(RDI) = Guest::kData;
+  g.poke<uint8_t>(0, {'h', 'e', 'l', 'l', 'o', 0});
+  CHECK(g.run() == StepResult::Halt);
+  CHECK(g.reg(RCX) == 5);
+}
+
+TEST(hle_get_system_time_as_filetime) {
+  Runtime rt;
+  rt.load_image(build_demo_pe("x", 0));
+  const uint64_t thunk = rt.kernel().bind_import("api-ms-win-core-sysinfo-l1-1-0.dll", "GetSystemTimeAsFileTime");
+  auto& s = rt.cpu().state();
+  const uint64_t out = Runtime::kStackTop - 0x800;
+  s.gpr[RCX] = out;
+  rt.cpu().push64(0x140001000);
+  s.rip = thunk;
+  CHECK(rt.cpu().step() == StepResult::Ok);
+  const uint64_t ft = rt.memory().read<uint64_t>(out);
+  CHECK(ft > 133801920000000000ull);  // after 2025-01-01
+  CHECK(ft < 157000000000000000ull);  // before ~2098
+  CHECK(s.rip == 0x140001000);
+}
+
 // ---------------------------------------------------------------- SIMD
 
 TEST(sse_packed_float_arith) {

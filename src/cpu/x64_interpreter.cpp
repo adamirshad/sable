@@ -273,7 +273,28 @@ void X64Interpreter::shift_group(Insn& i, int sz, unsigned count) {
       set_flag(kOF, false);
       break;
     }
-    default: throw CpuFault("unimplemented rotate-through-carry (rcl/rcr)");
+    case 2:
+    case 3: {  // rcl / rcr: rotate through carry (count is modulo bits+1)
+      unsigned c = sz < 4 ? cnt % (bits + 1) : cnt;
+      bool carry = flag(kCF);
+      r = a;
+      for (unsigned k = 0; k < c; ++k) {
+        bool out;
+        if (i.reg_op == 2) {
+          out = (r & sb) != 0;
+          r = ((r << 1) | (carry ? 1 : 0)) & m;
+        } else {
+          out = r & 1;
+          r = (r >> 1) | (carry ? sb : 0);
+        }
+        carry = out;
+      }
+      cf = carry;
+      if (i.reg_op == 2) set_flag(kOF, ((r & sb) != 0) != cf);
+      else set_flag(kOF, ((r & sb) != 0) != ((r & (sb >> 1)) != 0));
+      break;
+    }
+    default: throw CpuFault("#UD invalid shift group encoding");
   }
   set_flag(kCF, cf);
   write_rm(i, sz, r);
@@ -384,6 +405,30 @@ void X64Interpreter::group3(Insn& i, int sz) {
 }
 
 void X64Interpreter::string_op(Insn& i, uint8_t op, int sz) {
+  const int64_t step = flag(kDF) ? -sz : sz;
+  if (op == 0xAC || op == 0xAD || op == 0xA6 || op == 0xA7 || op == 0xAE || op == 0xAF) {
+    // lods / cmps / scas. REPE (F3) stops when ZF=0, REPNE (F2) when ZF=1.
+    const bool lods = op == 0xAC || op == 0xAD, cmps = op == 0xA6 || op == 0xA7;
+    uint64_t count = i.rep ? s_.gpr[RCX] : 1;
+    while (count) {
+      if (lods) {
+        set_reg(i, RAX, sz, read_mem(s_.gpr[RSI] + i.seg_base, sz));
+        s_.gpr[RSI] += step;
+      } else if (cmps) {
+        alu(7, read_mem(s_.gpr[RSI] + i.seg_base, sz), read_mem(s_.gpr[RDI], sz), sz);
+        s_.gpr[RSI] += step;
+        s_.gpr[RDI] += step;
+      } else {
+        alu(7, get_reg(i, RAX, sz), read_mem(s_.gpr[RDI], sz), sz);
+        s_.gpr[RDI] += step;
+      }
+      --count;
+      if (!i.rep) break;
+      s_.gpr[RCX] = count;
+      if (!lods && ((i.rep_pfx == 0xF3 && !flag(kZF)) || (i.rep_pfx == 0xF2 && flag(kZF)))) break;
+    }
+    return;
+  }
   const bool stos = (op == 0xAA || op == 0xAB);
   uint64_t count = i.rep ? s_.gpr[RCX] : 1;
   const int64_t delta = flag(kDF) ? -sz : sz;
@@ -395,6 +440,34 @@ void X64Interpreter::string_op(Insn& i, uint8_t op, int sz) {
     --count;
     if (i.rep) s_.gpr[RCX] = count;
   }
+}
+
+// kind: 0 bt, 1 bts, 2 btr, 3 btc. A register bit offset addresses memory
+// beyond the operand (signed, in bytes = offset >> 3); an immediate one wraps.
+void X64Interpreter::bit_test(Insn& i, int kind, uint64_t offset, bool offset_from_reg) {
+  const int sz = i.osz();
+  const unsigned bits = sz * 8;
+  auto apply = [&](uint64_t v, unsigned b) {
+    set_flag(kCF, (v >> b) & 1);
+    switch (kind) {
+      case 1: return v | (1ull << b);
+      case 2: return v & ~(1ull << b);
+      case 3: return v ^ (1ull << b);
+      default: return v;
+    }
+  };
+  if (i.is_reg || !offset_from_reg) {
+    const unsigned b = offset & (bits - 1);
+    const uint64_t v = read_rm(i, sz);
+    const uint64_t r = apply(v, b);
+    if (kind) write_rm(i, sz, r);
+    return;
+  }
+  const int64_t off = sext(offset, sz);
+  const uint64_t a = i.ea + i.seg_base + static_cast<uint64_t>(off >> 3);
+  const uint8_t v = mem_.read<uint8_t>(a);
+  const uint8_t r = static_cast<uint8_t>(apply(v, static_cast<unsigned>(off & 7)));
+  if (kind) mem_.write<uint8_t>(a, r);
 }
 
 void X64Interpreter::cpuid() {
@@ -677,6 +750,19 @@ StepResult X64Interpreter::execute(Insn& i) {
     case 0xF4: s_.rip = i.pc; return StepResult::Halt;
     case 0xF6: group3(i, 1); return next();
     case 0xF7: group3(i, osz); return next();
+    case 0xA6: case 0xAC: case 0xAE: string_op(i, op, 1); return next();
+    case 0xA7: case 0xAD: case 0xAF: string_op(i, op, osz); return next();
+    case 0xF5: set_flag(kCF, !flag(kCF)); return next();  // cmc
+    case 0xF8: set_flag(kCF, false); return next();       // clc
+    case 0xF9: set_flag(kCF, true); return next();        // stc
+    case 0x9E: {                                          // sahf
+      const uint64_t mask = kCF | kPF | (1ull << 4) | kZF | kSF;
+      s_.rflags = (s_.rflags & ~mask) | (((s_.gpr[RAX] >> 8) & 0xFF) & mask);
+      return next();
+    }
+    case 0x9F:  // lahf
+      s_.gpr[RAX] = (s_.gpr[RAX] & ~0xFF00ull) | (((s_.rflags & 0xD5) | 2) << 8);
+      return next();
     case 0xFC: set_flag(kDF, false); return next();  // cld
     case 0xFD: set_flag(kDF, true); return next();   // std
     case 0xFE: case 0xFF: {
@@ -742,6 +828,122 @@ StepResult X64Interpreter::execute_0f(Insn& i) {
   }
   switch (op) {
     case 0x0B: throw CpuFault("#UD ud2");
+    case 0xA3: case 0xAB: case 0xB3: case 0xBB: {  // bt / bts / btr / btc r/m, reg
+      decode_modrm(i, 0);
+      bit_test(i, (op >> 3) & 3, get_reg(i, i.reg, osz), true);
+      return next();
+    }
+    case 0xBA: {  // bt / bts / btr / btc r/m, imm8
+      decode_modrm(i, 1);
+      if (i.reg_op < 4) break;
+      bit_test(i, i.reg_op - 4, fetch8(i), false);
+      return next();
+    }
+    case 0xBC: case 0xBD: {  // bsf / bsr, or tzcnt / lzcnt with F3
+      decode_modrm(i, 0);
+      const uint64_t v = read_rm(i, osz);
+      const int bits = osz * 8;
+      if (i.rep_pfx == 0xF3) {
+        const unsigned n = v == 0 ? bits
+                           : op == 0xBC ? __builtin_ctzll(v)
+                                        : __builtin_clzll(v) - (64 - bits);
+        set_flag(kCF, v == 0);
+        set_flag(kZF, n == 0);
+        set_reg(i, i.reg, osz, n);
+      } else {
+        set_flag(kZF, v == 0);
+        if (v) set_reg(i, i.reg, osz, op == 0xBC ? __builtin_ctzll(v) : 63 - __builtin_clzll(v));
+        // v == 0: destination left unchanged (documented AMD behaviour, matched by Intel parts)
+      }
+      return next();
+    }
+    case 0xB8: {  // popcnt (F3 only)
+      if (i.rep_pfx != 0xF3) break;
+      decode_modrm(i, 0);
+      const uint64_t v = read_rm(i, osz);
+      s_.rflags &= ~(kCF | kPF | (1ull << 4) | kZF | kSF | kOF);
+      set_flag(kZF, v == 0);
+      set_reg(i, i.reg, osz, __builtin_popcountll(v));
+      return next();
+    }
+    case 0xC8: case 0xC9: case 0xCA: case 0xCB: case 0xCC: case 0xCD: case 0xCE: case 0xCF: {  // bswap
+      const int r = (op & 7) | (i.rex_b << 3);
+      if (i.rex_w) s_.gpr[r] = __builtin_bswap64(s_.gpr[r]);
+      else set_reg(i, r, 4, __builtin_bswap32(static_cast<uint32_t>(s_.gpr[r])));
+      return next();
+    }
+    case 0xB0: case 0xB1: {  // cmpxchg
+      const int sz = op == 0xB0 ? 1 : osz;
+      decode_modrm(i, 0);
+      const uint64_t dest = read_rm(i, sz);
+      alu(7, get_reg(i, RAX, sz), dest, sz);
+      if (flag(kZF)) write_rm(i, sz, get_reg(i, i.reg, sz));
+      else set_reg(i, RAX, sz, dest);
+      return next();
+    }
+    case 0xC0: case 0xC1: {  // xadd
+      const int sz = op == 0xC0 ? 1 : osz;
+      decode_modrm(i, 0);
+      const uint64_t dest = read_rm(i, sz), src = get_reg(i, i.reg, sz);
+      const uint64_t sum = alu(0, dest, src, sz);
+      set_reg(i, i.reg, sz, dest);
+      write_rm(i, sz, sum);
+      return next();
+    }
+    case 0xC7: {  // cmpxchg8b / cmpxchg16b
+      decode_modrm(i, 0);
+      if (i.reg_op != 1 || i.is_reg) break;
+      const uint64_t a = i.ea + i.seg_base;
+      if (i.rex_w) {
+        if (a & 15) throw CpuFault("#GP cmpxchg16b operand not 16-byte aligned");
+        const uint64_t lo = mem_.read<uint64_t>(a), hi = mem_.read<uint64_t>(a + 8);
+        const bool eq = lo == s_.gpr[RAX] && hi == s_.gpr[RDX];
+        set_flag(kZF, eq);
+        if (eq) {
+          mem_.write<uint64_t>(a, s_.gpr[RBX]);
+          mem_.write<uint64_t>(a + 8, s_.gpr[RCX]);
+        } else {
+          s_.gpr[RAX] = lo;
+          s_.gpr[RDX] = hi;
+        }
+      } else {
+        const uint64_t cur = mem_.read<uint64_t>(a);
+        const uint64_t expect = (s_.gpr[RDX] << 32) | (s_.gpr[RAX] & 0xFFFFFFFF);
+        set_flag(kZF, cur == expect);
+        if (cur == expect) {
+          mem_.write<uint64_t>(a, (s_.gpr[RCX] << 32) | (s_.gpr[RBX] & 0xFFFFFFFF));
+        } else {
+          set_reg(i, RAX, 4, cur);
+          set_reg(i, RDX, 4, cur >> 32);
+        }
+      }
+      return next();
+    }
+    case 0xA4: case 0xA5: case 0xAC: case 0xAD: {  // shld / shrd
+      const bool imm = op == 0xA4 || op == 0xAC, left = op <= 0xA5;
+      decode_modrm(i, imm ? 1 : 0);
+      const unsigned c = (imm ? fetch8(i) : s_.gpr[RCX]) & (osz == 8 ? 63u : 31u);
+      if (c == 0) return next();
+      const int bits = osz * 8;
+      const uint64_t m = size_mask(osz), sb = sign_bit(osz);
+      const uint64_t d = read_rm(i, osz) & m, src = get_reg(i, i.reg, osz) & m;
+      auto shl = [](uint64_t v, unsigned n) { return n >= 64 ? 0 : v << n; };
+      auto shr = [](uint64_t v, unsigned n) { return n >= 64 ? 0 : v >> n; };
+      uint64_t r;
+      bool cf;
+      if (left) {
+        r = (shl(d, c) | shr(src, bits - c)) & m;
+        cf = (shr(d, bits - c) & 1) != 0;
+      } else {
+        r = (shr(d, c) | shl(src, bits - c)) & m;
+        cf = (shr(d, c - 1) & 1) != 0;
+      }
+      set_flag(kCF, cf);
+      set_flag(kOF, ((r ^ d) & sb) != 0);
+      set_szp(r, osz);
+      write_rm(i, osz, r);
+      return next();
+    }
     case 0x38: return execute_simd(i, 2, fetch8(i));
     case 0x3A: return execute_simd(i, 3, fetch8(i));
     case 0x0D: case 0x18: case 0x19: case 0x1A: case 0x1B: case 0x1C: case 0x1D: case 0x1E: case 0x1F:

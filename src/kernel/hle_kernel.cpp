@@ -47,6 +47,16 @@ uint64_t hle_QueryPerformanceFrequency(Kernel& k, X64Interpreter& c) {
   return 1;
 }
 
+// FILETIME: 100 ns intervals since 1601-01-01 UTC.
+uint64_t hle_GetSystemTimeAsFileTime(Kernel& k, X64Interpreter& c) {
+  constexpr uint64_t kUnixEpochAsFileTime = 116444736000000000ull;
+  const auto since_unix = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                              std::chrono::system_clock::now().time_since_epoch())
+                              .count();
+  k.memory().write<uint64_t>(arg(c, 0), kUnixEpochAsFileTime + static_cast<uint64_t>(since_unix / 100));
+  return 0;
+}
+
 uint64_t hle_return_one(Kernel&, X64Interpreter&) { return 1; }
 uint64_t hle_return_zero(Kernel&, X64Interpreter&) { return 0; }
 
@@ -55,6 +65,8 @@ const std::unordered_map<std::string, HleFn>& table() {
       {"ExitProcess", hle_ExitProcess},
       {"OutputDebugStringA", hle_OutputDebugStringA},
       {"GetTickCount64", hle_GetTickCount64},
+      {"GetSystemTimeAsFileTime", hle_GetSystemTimeAsFileTime},
+      {"GetSystemTimePreciseAsFileTime", hle_GetSystemTimeAsFileTime},
       {"QueryPerformanceCounter", hle_QueryPerformanceCounter},
       {"QueryPerformanceFrequency", hle_QueryPerformanceFrequency},
       {"GetCurrentThreadId", hle_return_one},

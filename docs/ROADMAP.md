@@ -22,7 +22,8 @@ Games hit these within the first few thousand instructions:
 - [ ] fxsave/xsave, MXCSR exception status flags
 - [ ] Advertise SSSE3/SSE4.1/AVX/AVX2 in CPUID once each set is complete (currently only SSE/SSE2)
 - [ ] x87 FPU (rare in x64, but CRT code uses it)
-- [ ] `bt/bts/btr`, `bsf/bsr`, `tzcnt/lzcnt/popcnt`, `bswap`, `cmpxchg`, `xadd`, `rcl/rcr`
+- [x] `bt/bts/btr/btc`, `bsf/bsr`, `tzcnt/lzcnt/popcnt`, `bswap`, `cmpxchg`/`cmpxchg8b`/`cmpxchg16b`, `xadd`, `shld/shrd`, `rcl/rcr`, `lods/scas/cmps` with `repe/repne`, `lahf/sahf`, `clc/stc/cmc`
+- [ ] 8/16-bit `mul/div`, `movbe`, `rdrand`, `xgetbv`, BMI1/BMI2 (`andn`, `bzhi`, `shlx`, `pdep`...)
 - [ ] Differential testing against real hardware (run the same snippets natively on x86 and compare)
 
 ## M2: Performance (JIT)

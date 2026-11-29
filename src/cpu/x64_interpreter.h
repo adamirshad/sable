@@ -97,6 +97,7 @@ class X64Interpreter {
   void shift_group(Insn& i, int bytes, unsigned count);
   void group3(Insn& i, int bytes);
   void string_op(Insn& i, uint8_t op, int bytes);
+  void bit_test(Insn& i, int kind, uint64_t offset, bool offset_from_reg);
   void cpuid();
 
   Memory& mem_;
