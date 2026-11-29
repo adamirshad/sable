@@ -34,6 +34,11 @@ class PeBuilder {
   // rel32 for a RIP-relative operand/branch; trailing_imm = immediate bytes after it.
   void rel32(uint32_t target_rva, int trailing_imm = 0);
 
+  // Static TLS: template at template_rva, _tls_index at index_rva, optional
+  // NULL-terminated callback pointer array at callbacks_rva. Returns the directory RVA.
+  uint32_t set_tls(uint32_t template_rva, uint32_t template_size, uint32_t zero_fill, uint32_t index_rva,
+                   uint32_t callbacks_rva);
+
   void add_export(const std::string& name, uint32_t code_rva) { exports_[name] = code_rva; }
   void set_entry(uint32_t code_rva) { entry_ = code_rva; }
 
@@ -51,6 +56,7 @@ class PeBuilder {
   std::vector<uint32_t> relocs_;
   std::map<std::string, uint32_t> exports_;
   uint32_t entry_ = 0;
+  uint32_t tls_dir_ = 0;
 };
 
 }  // namespace sable

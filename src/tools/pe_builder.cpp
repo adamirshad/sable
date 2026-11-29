@@ -97,6 +97,24 @@ uint32_t PeBuilder::add_code_pointer(uint32_t code_rva) {
   return rva;
 }
 
+uint32_t PeBuilder::set_tls(uint32_t template_rva, uint32_t template_size, uint32_t zero_fill, uint32_t index_rva,
+                           uint32_t callbacks_rva) {
+  const uint32_t dir = add_zeros(40, 8);
+  const size_t off = dir - kDataRva;
+  auto ptr = [&](size_t field, uint32_t rva) {
+    if (!rva) return;
+    put<uint64_t>(data_, off + field, image_base_ + rva);
+    relocs_.push_back(static_cast<uint32_t>(dir + field));
+  };
+  ptr(0, template_rva);
+  ptr(8, template_rva + template_size);
+  ptr(16, index_rva);
+  ptr(24, callbacks_rva);
+  put<uint32_t>(data_, off + 32, zero_fill);
+  tls_dir_ = dir;
+  return dir;
+}
+
 void PeBuilder::emit32(uint32_t v) {
   for (int k = 0; k < 4; ++k) code_.push_back(static_cast<uint8_t>(v >> (k * 8)));
 }
@@ -206,6 +224,10 @@ std::vector<uint8_t> PeBuilder::build() const {
   }
   put<uint32_t>(f, opt + 112 + 40, rel_rva);
   put<uint32_t>(f, opt + 112 + 44, rel_size);
+  if (tls_dir_) {
+    put<uint32_t>(f, opt + 112 + 72, tls_dir_);
+    put<uint32_t>(f, opt + 112 + 76, 40);
+  }
 
   uint32_t raw = hdr_size;
   size_t sh = opt + 0xF0;

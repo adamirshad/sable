@@ -1,0 +1,607 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// HLE of the Win32 / GDK user-mode layer that every title touches during
+// start-up: C runtime initialisation, heaps and virtual memory, last-error,
+// critical sections and SRW locks, TLS/FLS, interlocked SLists, module
+// lookups, and a few system queries.
+//
+// Threading is not emulated yet: everything runs on one guest thread, so
+// locks are no-ops and TLS/FLS have a single set of slots.
+#include <cstdlib>
+#include <cstring>
+#include <iostream>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "kernel/hle_kernel.h"
+
+namespace sable {
+namespace {
+
+// Windows x64 ABI: RCX, RDX, R8, R9, then the stack above the 32-byte shadow space.
+uint64_t arg(X64Interpreter& c, int n) {
+  static const Reg regs[] = {RCX, RDX, R8, R9};
+  if (n < 4) return c.state().gpr[regs[n]];
+  return c.memory().read<uint64_t>(c.state().gpr[RSP] + 8 + 8ull * n);
+}
+
+constexpr uint64_t kTebLastError = 0x68;
+constexpr uint64_t kTebTlsSlots = 0x1480;
+constexpr uint64_t kTebStackBase = 0x08, kTebStackLimit = 0x10;
+
+void set_last_error(Kernel& k, uint32_t v) { k.memory().write<uint32_t>(k.host.teb + kTebLastError, v); }
+
+// ---------------------------------------------------------------- C runtime start-up
+
+void ensure_crt_args(Kernel& k) {
+  if (k.argv_ptr) return;
+  auto& h = k.heap();
+  auto& m = k.memory();
+  const uint64_t name = k.alloc_string(k.host.exe_name), wname = k.alloc_wstring(k.host.exe_name);
+  const uint64_t argv = h.alloc(16, true), wargv = h.alloc(16, true);
+  m.write<uint64_t>(argv, name);
+  m.write<uint64_t>(wargv, wname);
+  k.argv_ptr = h.alloc(8, true);
+  m.write<uint64_t>(k.argv_ptr, argv);
+  k.wargv_ptr = h.alloc(8, true);
+  m.write<uint64_t>(k.wargv_ptr, wargv);
+  k.argc_ptr = h.alloc(4, true);
+  m.write<uint32_t>(k.argc_ptr, 1);
+  k.env_ptr = h.alloc(8, true);   // empty, NULL-terminated environment
+  k.wenv_ptr = h.alloc(8, true);
+  k.commode_ptr = h.alloc(4, true);
+}
+
+uint64_t hle_p_argc(Kernel& k, X64Interpreter&) { ensure_crt_args(k); return k.argc_ptr; }
+uint64_t hle_p_argv(Kernel& k, X64Interpreter&) { ensure_crt_args(k); return k.argv_ptr; }
+uint64_t hle_p_wargv(Kernel& k, X64Interpreter&) { ensure_crt_args(k); return k.wargv_ptr; }
+uint64_t hle_p_commode(Kernel& k, X64Interpreter&) { ensure_crt_args(k); return k.commode_ptr; }
+uint64_t hle_initial_env(Kernel& k, X64Interpreter&) { ensure_crt_args(k); return k.env_ptr; }
+uint64_t hle_initial_wenv(Kernel& k, X64Interpreter&) { ensure_crt_args(k); return k.wenv_ptr; }
+
+uint64_t hle_initialize_onexit_table(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 0)) {
+    const uint8_t zeros[24] = {};
+    k.memory().write(arg(c, 0), zeros, sizeof zeros);
+  }
+  return 0;
+}
+
+// _initterm(begin, end): call every non-null function pointer in [begin, end).
+uint64_t hle_initterm(Kernel& k, X64Interpreter& c) {
+  const uint64_t begin = arg(c, 0), end = arg(c, 1);
+  for (uint64_t p = begin; p < end; p += 8) {
+    const uint64_t fn = k.memory().read<uint64_t>(p);
+    if (fn && !k.host.call(fn, {}, nullptr)) break;
+  }
+  return 0;
+}
+
+// _initterm_e: like _initterm, but stops at the first initialiser returning non-zero.
+uint64_t hle_initterm_e(Kernel& k, X64Interpreter& c) {
+  const uint64_t begin = arg(c, 0), end = arg(c, 1);
+  for (uint64_t p = begin; p < end; p += 8) {
+    const uint64_t fn = k.memory().read<uint64_t>(p);
+    if (!fn) continue;
+    uint64_t r = 0;
+    if (!k.host.call(fn, {}, &r)) return 1;
+    if (static_cast<uint32_t>(r)) return static_cast<uint32_t>(r);
+  }
+  return 0;
+}
+
+uint64_t hle_exit(Kernel& k, X64Interpreter& c) {
+  k.request_exit(static_cast<int>(arg(c, 0)));
+  return 0;
+}
+uint64_t hle_abort(Kernel& k, X64Interpreter&) {
+  std::cerr << "[hle] guest called abort()/terminate()\n";
+  k.request_exit(3);
+  return 0;
+}
+
+uint64_t hle_errno(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["errno"];
+  if (!p) p = k.heap().alloc(4, true);
+  return p;
+}
+
+// ---------------------------------------------------------------- memory
+
+uint64_t hle_malloc(Kernel& k, X64Interpreter& c) { return k.heap().alloc(arg(c, 0), false); }
+uint64_t hle_calloc(Kernel& k, X64Interpreter& c) { return k.heap().alloc(arg(c, 0) * arg(c, 1), true); }
+uint64_t hle_free(Kernel& k, X64Interpreter& c) { k.heap().free(arg(c, 0)); return 0; }
+uint64_t hle_realloc(Kernel& k, X64Interpreter& c) { return k.heap().realloc(arg(c, 0), arg(c, 1)); }
+
+uint64_t hle_GetProcessHeap(Kernel& k, X64Interpreter&) { return k.process_heap; }
+uint64_t hle_HeapAlloc(Kernel& k, X64Interpreter& c) { return k.heap().alloc(arg(c, 2), (arg(c, 1) & 0x8) != 0); }
+uint64_t hle_HeapFree(Kernel& k, X64Interpreter& c) { k.heap().free(arg(c, 2)); return 1; }
+uint64_t hle_HeapReAlloc(Kernel& k, X64Interpreter& c) { return k.heap().realloc(arg(c, 2), arg(c, 3)); }
+uint64_t hle_HeapSize(Kernel& k, X64Interpreter& c) { return k.heap().size_of(arg(c, 2)); }
+uint64_t hle_HeapCreate(Kernel& k, X64Interpreter&) { return k.process_heap; }
+uint64_t hle_LocalAlloc(Kernel& k, X64Interpreter& c) { return k.heap().alloc(arg(c, 1), (arg(c, 0) & 0x40) != 0); }
+uint64_t hle_LocalFree(Kernel& k, X64Interpreter& c) { k.heap().free(arg(c, 0)); return 0; }
+
+uint64_t hle_VirtualAlloc(Kernel& k, X64Interpreter& c) {
+  const uint64_t addr = arg(c, 0), size = arg(c, 1);
+  if (!size) {
+    set_last_error(k, 87);  // ERROR_INVALID_PARAMETER
+    return 0;
+  }
+  if (!addr) return k.heap().alloc_pages(size);
+  k.memory().map(addr & ~0xFFFull, size + (addr & 0xFFF));
+  return addr;
+}
+uint64_t hle_VirtualProtect(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 3)) k.memory().write<uint32_t>(arg(c, 3), 0x04);  // old protection: PAGE_READWRITE
+  return 1;
+}
+
+// Host-speed versions of the hottest C runtime routines.
+uint64_t hle_memset(Kernel& k, X64Interpreter& c) {
+  std::vector<uint8_t> buf(arg(c, 2), static_cast<uint8_t>(arg(c, 1)));
+  if (!buf.empty()) k.memory().write(arg(c, 0), buf.data(), buf.size());
+  return arg(c, 0);
+}
+uint64_t hle_memmove(Kernel& k, X64Interpreter& c) {
+  std::vector<uint8_t> buf(arg(c, 2));
+  if (!buf.empty()) {
+    k.memory().read(arg(c, 1), buf.data(), buf.size());
+    k.memory().write(arg(c, 0), buf.data(), buf.size());
+  }
+  return arg(c, 0);
+}
+uint64_t hle_memcmp(Kernel& k, X64Interpreter& c) {
+  const size_t n = arg(c, 2);
+  std::vector<uint8_t> a(n), b(n);
+  if (n) {
+    k.memory().read(arg(c, 0), a.data(), n);
+    k.memory().read(arg(c, 1), b.data(), n);
+  }
+  const int r = n ? std::memcmp(a.data(), b.data(), n) : 0;
+  return static_cast<uint64_t>(static_cast<int64_t>(r < 0 ? -1 : r > 0 ? 1 : 0));
+}
+uint64_t hle_strlen(Kernel& k, X64Interpreter& c) { return k.memory().read_cstring(arg(c, 0), 1u << 30).size(); }
+uint64_t hle_wcslen(Kernel& k, X64Interpreter& c) {
+  uint64_t n = 0;
+  while (k.memory().read<uint16_t>(arg(c, 0) + 2 * n)) ++n;
+  return n;
+}
+uint64_t hle_strcmp(Kernel& k, X64Interpreter& c) {
+  const int r = std::strcmp(k.memory().read_cstring(arg(c, 0), 1u << 30).c_str(),
+                            k.memory().read_cstring(arg(c, 1), 1u << 30).c_str());
+  return static_cast<uint64_t>(static_cast<int64_t>(r < 0 ? -1 : r > 0 ? 1 : 0));
+}
+uint64_t hle_strncmp(Kernel& k, X64Interpreter& c) {
+  const size_t n = arg(c, 2);
+  const int r = std::strncmp(k.memory().read_cstring(arg(c, 0), n).c_str(),
+                             k.memory().read_cstring(arg(c, 1), n).c_str(), n);
+  return static_cast<uint64_t>(static_cast<int64_t>(r < 0 ? -1 : r > 0 ? 1 : 0));
+}
+
+// ---------------------------------------------------------------- errors, locks, misc
+
+uint64_t hle_GetLastError(Kernel& k, X64Interpreter&) { return k.memory().read<uint32_t>(k.host.teb + kTebLastError); }
+uint64_t hle_SetLastError(Kernel& k, X64Interpreter& c) {
+  set_last_error(k, static_cast<uint32_t>(arg(c, 0)));
+  return 0;
+}
+
+uint64_t hle_InitializeCriticalSection(Kernel& k, X64Interpreter& c) {
+  const uint8_t zeros[40] = {};
+  if (arg(c, 0)) k.memory().write(arg(c, 0), zeros, sizeof zeros);
+  return 1;
+}
+
+uint64_t hle_InitializeSListHead(Kernel& k, X64Interpreter& c) {
+  k.memory().write<uint64_t>(arg(c, 0), 0);
+  k.memory().write<uint64_t>(arg(c, 0) + 8, 0);
+  return 0;
+}
+// Header layout used by these HLE functions: [depth][first entry].
+uint64_t hle_InterlockedPushEntrySList(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  const uint64_t head = arg(c, 0), entry = arg(c, 1);
+  const uint64_t old = m.read<uint64_t>(head + 8);
+  m.write<uint64_t>(entry, old);
+  m.write<uint64_t>(head + 8, entry);
+  m.write<uint64_t>(head, m.read<uint64_t>(head) + 1);
+  return old;
+}
+uint64_t hle_InterlockedPopEntrySList(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  const uint64_t head = arg(c, 0), first = m.read<uint64_t>(head + 8);
+  if (first) {
+    m.write<uint64_t>(head + 8, m.read<uint64_t>(first));
+    m.write<uint64_t>(head, m.read<uint64_t>(head) - 1);
+  }
+  return first;
+}
+uint64_t hle_InterlockedFlushSList(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  const uint64_t first = m.read<uint64_t>(arg(c, 0) + 8);
+  m.write<uint64_t>(arg(c, 0), 0);
+  m.write<uint64_t>(arg(c, 0) + 8, 0);
+  return first;
+}
+
+uint64_t hle_identity(Kernel&, X64Interpreter& c) { return arg(c, 0); }  // Encode/DecodePointer
+
+uint64_t hle_IsProcessorFeaturePresent(Kernel&, X64Interpreter& c) {
+  switch (arg(c, 0)) {
+    case 2:   // PF_COMPARE_EXCHANGE_DOUBLE
+    case 6:   // PF_XMMI_INSTRUCTIONS_AVAILABLE (SSE)
+    case 8:   // PF_RDTSC_INSTRUCTION_AVAILABLE
+    case 10:  // PF_XMMI64_INSTRUCTIONS_AVAILABLE (SSE2)
+    case 12:  // PF_NX_ENABLED
+    case 14:  // PF_COMPARE_EXCHANGE128
+      return 1;
+    default: return 0;
+  }
+}
+
+uint64_t hle_GetCurrentProcess(Kernel&, X64Interpreter&) { return ~0ull; }      // (HANDLE)-1
+uint64_t hle_GetCurrentThread(Kernel&, X64Interpreter&) { return ~0ull - 1; }   // (HANDLE)-2
+
+uint64_t hle_GetSystemInfo(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  const uint64_t p = arg(c, 0);
+  const uint8_t zeros[48] = {};
+  m.write(p, zeros, sizeof zeros);
+  m.write<uint16_t>(p + 0, 9);  // PROCESSOR_ARCHITECTURE_AMD64
+  m.write<uint32_t>(p + 4, 0x1000);
+  m.write<uint64_t>(p + 8, 0x10000);
+  m.write<uint64_t>(p + 16, 0x7FFFFFFEFFFFull);
+  m.write<uint64_t>(p + 24, 0xFF);
+  m.write<uint32_t>(p + 32, 8);
+  m.write<uint32_t>(p + 36, 8664);
+  m.write<uint32_t>(p + 40, 0x10000);
+  m.write<uint16_t>(p + 44, 0x17);
+  return 0;
+}
+
+uint64_t hle_GetCurrentThreadStackLimits(Kernel& k, X64Interpreter& c) {
+  auto& m = k.memory();
+  m.write<uint64_t>(arg(c, 0), m.read<uint64_t>(k.host.teb + kTebStackLimit));
+  m.write<uint64_t>(arg(c, 1), m.read<uint64_t>(k.host.teb + kTebStackBase));
+  return 0;
+}
+
+uint64_t hle_GetStartupInfoW(Kernel& k, X64Interpreter& c) {
+  const uint8_t zeros[104] = {};
+  k.memory().write(arg(c, 0), zeros, sizeof zeros);
+  k.memory().write<uint32_t>(arg(c, 0), 104);
+  return 0;
+}
+
+uint64_t hle_GetCommandLineA(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["cmdline_a"];
+  if (!p) p = k.alloc_string(k.host.exe_name);
+  return p;
+}
+uint64_t hle_GetCommandLineW(Kernel& k, X64Interpreter&) {
+  auto& p = k.named_statics["cmdline_w"];
+  if (!p) p = k.alloc_wstring(k.host.exe_name);
+  return p;
+}
+
+// ---------------------------------------------------------------- TLS / FLS
+
+uint64_t hle_TlsAlloc(Kernel& k, X64Interpreter&) {
+  for (int i = 0; i < 64; ++i)
+    if (!(k.tls_used & (1ull << i))) {
+      k.tls_used |= 1ull << i;
+      k.memory().write<uint64_t>(k.host.teb + kTebTlsSlots + 8ull * i, 0);
+      return static_cast<uint64_t>(i);
+    }
+  return 0xFFFFFFFFu;  // TLS_OUT_OF_INDEXES
+}
+uint64_t hle_TlsFree(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 0) < 64) k.tls_used &= ~(1ull << arg(c, 0));
+  return 1;
+}
+uint64_t hle_TlsGetValue(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 0) >= 64) return 0;
+  set_last_error(k, 0);
+  return k.memory().read<uint64_t>(k.host.teb + kTebTlsSlots + 8 * arg(c, 0));
+}
+uint64_t hle_TlsSetValue(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 0) >= 64) return 0;
+  k.memory().write<uint64_t>(k.host.teb + kTebTlsSlots + 8 * arg(c, 0), arg(c, 1));
+  return 1;
+}
+
+uint64_t hle_FlsAlloc(Kernel& k, X64Interpreter&) {
+  k.fls_slots.push_back(0);
+  k.fls_used.push_back(true);
+  return k.fls_slots.size() - 1;
+}
+uint64_t hle_FlsFree(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 0) < k.fls_used.size()) k.fls_used[arg(c, 0)] = false;
+  return 1;
+}
+uint64_t hle_FlsGetValue(Kernel& k, X64Interpreter& c) {
+  return arg(c, 0) < k.fls_slots.size() ? k.fls_slots[arg(c, 0)] : 0;
+}
+uint64_t hle_FlsSetValue(Kernel& k, X64Interpreter& c) {
+  if (arg(c, 0) >= k.fls_slots.size()) return 0;
+  k.fls_slots[arg(c, 0)] = arg(c, 1);
+  return 1;
+}
+
+// ---------------------------------------------------------------- modules
+
+std::string name_arg(Kernel& k, uint64_t p, bool wide) {
+  if (!p) return {};
+  return wide ? k.read_wstring(p) : k.memory().read_cstring(p);
+}
+
+uint64_t module_handle(Kernel& k, X64Interpreter& c, bool wide) {
+  const uint64_t h = k.host.module_handle(name_arg(k, arg(c, 0), wide));
+  if (!h) set_last_error(k, 126);  // ERROR_MOD_NOT_FOUND
+  return h;
+}
+uint64_t hle_GetModuleHandleA(Kernel& k, X64Interpreter& c) { return module_handle(k, c, false); }
+uint64_t hle_GetModuleHandleW(Kernel& k, X64Interpreter& c) { return module_handle(k, c, true); }
+uint64_t hle_GetModuleHandleExW(Kernel& k, X64Interpreter& c) {
+  // GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS (4) isn't supported yet: report the main module.
+  const uint64_t h = (arg(c, 0) & 4) ? k.host.module_handle("") : k.host.module_handle(name_arg(k, arg(c, 1), true));
+  if (arg(c, 2)) k.memory().write<uint64_t>(arg(c, 2), h);
+  return h ? 1 : 0;
+}
+
+uint64_t load_library(Kernel& k, X64Interpreter& c, bool wide) {
+  const uint64_t h = k.host.load_library(name_arg(k, arg(c, 0), wide));
+  if (!h) set_last_error(k, 126);
+  return h;
+}
+uint64_t hle_LoadLibraryA(Kernel& k, X64Interpreter& c) { return load_library(k, c, false); }
+uint64_t hle_LoadLibraryW(Kernel& k, X64Interpreter& c) { return load_library(k, c, true); }
+
+uint64_t hle_GetProcAddress(Kernel& k, X64Interpreter& c) {
+  const uint64_t name = arg(c, 1);
+  if (name < 0x10000) {  // import by ordinal: not supported yet
+    set_last_error(k, 127);
+    return 0;
+  }
+  const uint64_t p = k.host.proc_address(arg(c, 0), k.memory().read_cstring(name));
+  if (!p) set_last_error(k, 127);  // ERROR_PROC_NOT_FOUND
+  return p;
+}
+
+uint64_t module_file_name(Kernel& k, X64Interpreter& c, bool wide) {
+  const std::string path = "G:\\" + k.host.exe_name;
+  const uint64_t buf = arg(c, 1), size = arg(c, 2);
+  if (!size) return 0;
+  const size_t n = std::min<size_t>(path.size(), size - 1);
+  for (size_t i = 0; i <= n; ++i) {
+    const char ch = i < n ? path[i] : 0;
+    if (wide) k.memory().write<uint16_t>(buf + 2 * i, static_cast<unsigned char>(ch));
+    else k.memory().write<uint8_t>(buf + i, static_cast<uint8_t>(ch));
+  }
+  return n;
+}
+uint64_t hle_GetModuleFileNameA(Kernel& k, X64Interpreter& c) { return module_file_name(k, c, false); }
+uint64_t hle_GetModuleFileNameW(Kernel& k, X64Interpreter& c) { return module_file_name(k, c, true); }
+
+// ---------------------------------------------------------------- console output
+
+constexpr uint64_t kStdHandleBase = 0xF0000000;
+
+// Guest console output, with a "[guest] " prefix at the start of each line.
+void guest_out(Kernel& k, const std::string& s) {
+  bool& at_start = k.output_at_line_start;
+  std::string out;
+  for (char ch : s) {
+    if (at_start) out += "[guest] ";
+    out += ch;
+    at_start = ch == '\n';
+  }
+  std::cout << out << std::flush;
+}
+uint64_t hle_GetStdHandle(Kernel&, X64Interpreter& c) { return kStdHandleBase | (arg(c, 0) & 0xFF); }
+uint64_t hle_WriteFile(Kernel& k, X64Interpreter& c) {
+  const uint64_t h = arg(c, 0), buf = arg(c, 1), n = arg(c, 2), written = arg(c, 3);
+  if ((h & ~0xFFull) != kStdHandleBase) {
+    set_last_error(k, 6);  // ERROR_INVALID_HANDLE: real file I/O isn't emulated yet
+    return 0;
+  }
+  std::string s(n, '\0');
+  if (n) k.memory().read(buf, s.data(), n);
+  guest_out(k, s);
+  if (written) k.memory().write<uint32_t>(written, static_cast<uint32_t>(n));
+  return 1;
+}
+
+bool is_std_handle(uint64_t h) { return (h & ~0xFFull) == kStdHandleBase; }
+
+// NtWriteFile(handle, event, apc, apc_ctx, iosb, buffer, length, offset, key)
+uint64_t hle_NtWriteFile(Kernel& k, X64Interpreter& c) {
+  const uint64_t h = arg(c, 0), iosb = arg(c, 4), buf = arg(c, 5), n = arg(c, 6) & 0xFFFFFFFF;
+  if (!is_std_handle(h)) return 0xC0000008;  // STATUS_INVALID_HANDLE
+  std::string s(n, '\0');
+  if (n) k.memory().read(buf, s.data(), n);
+  guest_out(k, s);
+  if (iosb) {
+    k.memory().write<uint64_t>(iosb, 0);      // Status = STATUS_SUCCESS
+    k.memory().write<uint64_t>(iosb + 8, n);  // Information = bytes written
+  }
+  return 0;
+}
+
+uint64_t hle_WriteConsoleW(Kernel& k, X64Interpreter& c) {
+  const uint64_t buf = arg(c, 1), n = arg(c, 2) & 0xFFFFFFFF, written = arg(c, 3);
+  std::string s;
+  for (uint64_t i = 0; i < n; ++i) {
+    const uint16_t ch = k.memory().read<uint16_t>(buf + 2 * i);
+    s.push_back(ch < 0x80 ? static_cast<char>(ch) : '?');
+  }
+  guest_out(k, s);
+  if (written) k.memory().write<uint32_t>(written, static_cast<uint32_t>(n));
+  return 1;
+}
+
+uint64_t hle_GetFileType(Kernel& k, X64Interpreter& c) {
+  if (is_std_handle(arg(c, 0))) return 2;  // FILE_TYPE_CHAR
+  set_last_error(k, 6);
+  return 0;  // FILE_TYPE_UNKNOWN
+}
+
+// Not a console: programs then fall back to WriteFile/NtWriteFile for output.
+uint64_t hle_GetConsoleMode(Kernel& k, X64Interpreter&) {
+  set_last_error(k, 6);
+  return 0;
+}
+
+uint64_t hle_GetEnvironmentVariable(Kernel& k, X64Interpreter&) {
+  set_last_error(k, 203);  // ERROR_ENVVAR_NOT_FOUND: the guest environment is empty
+  return 0;
+}
+
+// ProcessPrng(buffer, length) / BCryptGenRandom(alg, buffer, length, flags)
+void fill_random(Kernel& k, uint64_t buf, uint64_t n) {
+  std::vector<uint8_t> bytes(n);
+  arc4random_buf(bytes.data(), bytes.size());
+  if (n) k.memory().write(buf, bytes.data(), n);
+}
+uint64_t hle_ProcessPrng(Kernel& k, X64Interpreter& c) {
+  fill_random(k, arg(c, 0), arg(c, 1));
+  return 1;
+}
+uint64_t hle_BCryptGenRandom(Kernel& k, X64Interpreter& c) {
+  fill_random(k, arg(c, 1), arg(c, 2) & 0xFFFFFFFF);
+  return 0;  // STATUS_SUCCESS
+}
+
+uint64_t hle_AddVectoredExceptionHandler(Kernel&, X64Interpreter& c) { return arg(c, 1) ? arg(c, 1) : 1; }
+
+uint64_t ret0(Kernel&, X64Interpreter&) { return 0; }
+uint64_t ret1(Kernel&, X64Interpreter&) { return 1; }
+
+}  // namespace
+
+void register_win32_hle(std::unordered_map<std::string, HleFn>& t) {
+  // C runtime start-up (api-ms-win-crt-runtime / ucrtbase)
+  t["__p___argc"] = hle_p_argc;
+  t["__p___argv"] = hle_p_argv;
+  t["__p___wargv"] = hle_p_wargv;
+  t["__p__commode"] = hle_p_commode;
+  t["_get_initial_narrow_environment"] = hle_initial_env;
+  t["_get_initial_wide_environment"] = hle_initial_wenv;
+  t["_initialize_onexit_table"] = hle_initialize_onexit_table;
+  t["_initterm"] = hle_initterm;
+  t["_initterm_e"] = hle_initterm_e;
+  t["exit"] = hle_exit;
+  t["_exit"] = hle_exit;
+  t["abort"] = hle_abort;
+  t["terminate"] = hle_abort;
+  t["_errno"] = hle_errno;
+  for (const char* n : {"_configure_narrow_argv", "_configure_wide_argv", "_initialize_narrow_environment",
+                        "_initialize_wide_environment", "_set_app_type", "__setusermatherr", "_set_fmode",
+                        "_configthreadlocale", "_set_new_mode", "_seh_filter_exe", "_crt_atexit",
+                        "_register_onexit_function", "_register_thread_local_exe_atexit_callback", "_cexit",
+                        "_c_exit", "_set_invalid_parameter_handler", "_set_purecall_handler"})
+    t[n] = ret0;
+
+  // Memory
+  t["malloc"] = hle_malloc;
+  t["calloc"] = hle_calloc;
+  t["free"] = hle_free;
+  t["realloc"] = hle_realloc;
+  t["GetProcessHeap"] = hle_GetProcessHeap;
+  t["HeapAlloc"] = hle_HeapAlloc;
+  t["HeapFree"] = hle_HeapFree;
+  t["HeapReAlloc"] = hle_HeapReAlloc;
+  t["HeapSize"] = hle_HeapSize;
+  t["HeapCreate"] = hle_HeapCreate;
+  t["HeapDestroy"] = ret1;
+  t["HeapSetInformation"] = ret1;
+  t["LocalAlloc"] = hle_LocalAlloc;
+  t["LocalFree"] = hle_LocalFree;
+  t["VirtualAlloc"] = hle_VirtualAlloc;
+  t["VirtualFree"] = ret1;
+  t["VirtualProtect"] = hle_VirtualProtect;
+  t["memset"] = hle_memset;
+  t["memcpy"] = hle_memmove;
+  t["memmove"] = hle_memmove;
+  t["memcmp"] = hle_memcmp;
+  t["strlen"] = hle_strlen;
+  t["wcslen"] = hle_wcslen;
+  t["strcmp"] = hle_strcmp;
+  t["strncmp"] = hle_strncmp;
+
+  // Errors, synchronisation (single-threaded: locks always succeed)
+  t["GetLastError"] = hle_GetLastError;
+  t["SetLastError"] = hle_SetLastError;
+  t["InitializeCriticalSection"] = hle_InitializeCriticalSection;
+  t["InitializeCriticalSectionAndSpinCount"] = hle_InitializeCriticalSection;
+  t["InitializeCriticalSectionEx"] = hle_InitializeCriticalSection;
+  t["TryEnterCriticalSection"] = ret1;
+  t["TryAcquireSRWLockExclusive"] = ret1;
+  t["TryAcquireSRWLockShared"] = ret1;
+  for (const char* n : {"EnterCriticalSection", "LeaveCriticalSection", "DeleteCriticalSection", "InitializeSRWLock",
+                        "AcquireSRWLockExclusive", "AcquireSRWLockShared", "ReleaseSRWLockExclusive",
+                        "ReleaseSRWLockShared"})
+    t[n] = ret0;
+  t["InitializeSListHead"] = hle_InitializeSListHead;
+  t["InterlockedPushEntrySList"] = hle_InterlockedPushEntrySList;
+  t["InterlockedPopEntrySList"] = hle_InterlockedPopEntrySList;
+  t["InterlockedFlushSList"] = hle_InterlockedFlushSList;
+  t["EncodePointer"] = hle_identity;
+  t["DecodePointer"] = hle_identity;
+
+  // System / process queries
+  t["IsProcessorFeaturePresent"] = hle_IsProcessorFeaturePresent;
+  t["IsDebuggerPresent"] = ret0;
+  t["GetCurrentProcess"] = hle_GetCurrentProcess;
+  t["GetCurrentThread"] = hle_GetCurrentThread;
+  t["GetCurrentProcessorNumber"] = ret0;
+  t["GetSystemInfo"] = hle_GetSystemInfo;
+  t["GetCurrentThreadStackLimits"] = hle_GetCurrentThreadStackLimits;
+  t["GetStartupInfoW"] = hle_GetStartupInfoW;
+  t["GetCommandLineA"] = hle_GetCommandLineA;
+  t["GetCommandLineW"] = hle_GetCommandLineW;
+  t["SetUnhandledExceptionFilter"] = ret0;
+  t["UnhandledExceptionFilter"] = ret0;
+  t["DisableThreadLibraryCalls"] = ret1;
+
+  // TLS / FLS
+  t["TlsAlloc"] = hle_TlsAlloc;
+  t["TlsFree"] = hle_TlsFree;
+  t["TlsGetValue"] = hle_TlsGetValue;
+  t["TlsSetValue"] = hle_TlsSetValue;
+  t["FlsAlloc"] = hle_FlsAlloc;
+  t["FlsFree"] = hle_FlsFree;
+  t["FlsGetValue"] = hle_FlsGetValue;
+  t["FlsSetValue"] = hle_FlsSetValue;
+
+  // Modules
+  t["GetModuleHandleA"] = hle_GetModuleHandleA;
+  t["GetModuleHandleW"] = hle_GetModuleHandleW;
+  t["GetModuleHandleExW"] = hle_GetModuleHandleExW;
+  t["LoadLibraryA"] = hle_LoadLibraryA;
+  t["LoadLibraryExA"] = hle_LoadLibraryA;
+  t["LoadLibraryW"] = hle_LoadLibraryW;
+  t["LoadLibraryExW"] = hle_LoadLibraryW;
+  t["FreeLibrary"] = ret1;
+  t["GetProcAddress"] = hle_GetProcAddress;
+  t["GetModuleFileNameA"] = hle_GetModuleFileNameA;
+  t["GetModuleFileNameW"] = hle_GetModuleFileNameW;
+
+  // Console
+  t["GetStdHandle"] = hle_GetStdHandle;
+  t["WriteFile"] = hle_WriteFile;
+  t["NtWriteFile"] = hle_NtWriteFile;
+  t["WriteConsoleW"] = hle_WriteConsoleW;
+  t["GetFileType"] = hle_GetFileType;
+  t["GetConsoleMode"] = hle_GetConsoleMode;
+  t["GetEnvironmentVariableW"] = hle_GetEnvironmentVariable;
+  t["GetEnvironmentVariableA"] = hle_GetEnvironmentVariable;
+  t["ProcessPrng"] = hle_ProcessPrng;
+  t["BCryptGenRandom"] = hle_BCryptGenRandom;
+  t["AddVectoredExceptionHandler"] = hle_AddVectoredExceptionHandler;
+  t["RemoveVectoredExceptionHandler"] = ret1;
+  t["SetThreadStackGuarantee"] = ret1;
+}
+
+}  // namespace sable

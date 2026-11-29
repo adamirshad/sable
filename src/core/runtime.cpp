@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/runtime.h"
 
+#include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
@@ -10,9 +11,111 @@
 
 namespace sable {
 
+namespace {
+std::string normalize_module_name(std::string n) {
+  const size_t slash = n.find_last_of("\\/");
+  if (slash != std::string::npos) n = n.substr(slash + 1);
+  for (auto& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+  if (n.find('.') == std::string::npos) n += ".dll";
+  return n;
+}
+}  // namespace
+
 Runtime::Runtime() : cpu_(mem_), kernel_(mem_) {
   cpu_.set_trap_range(Kernel::kThunkBase, Kernel::kMaxThunks * Kernel::kThunkStride,
                       [this](X64Interpreter& c) { return kernel_.handle_trap(c); });
+  install_kernel_host();
+}
+
+void Runtime::install_kernel_host() {
+  KernelHost& h = kernel_.host;
+  h.teb = kTebBase;
+  h.call = [this](uint64_t fn, std::vector<uint64_t> args, uint64_t* result) {
+    std::string err;
+    const bool ok = call_guest(fn, args, &err, result);
+    if (!ok) std::cerr << "[hle] guest callback did not complete: " << err << "\n";
+    return ok;
+  };
+  h.module_handle = [this](const std::string& name) -> uint64_t {
+    if (name.empty()) return loader_.modules().empty() ? 0 : loader_.modules()[0]->base;
+    const std::string n = normalize_module_name(name);
+    if (LoadedModule* m = loader_.find_loaded(n)) return m->base;
+    if (ModuleLoader::physical_dll_name(n).empty()) return kHleModuleHandle;
+    return 0;
+  };
+  h.load_library = [this](const std::string& name) -> uint64_t {
+    const std::string n = normalize_module_name(name);
+    const std::string phys = ModuleLoader::physical_dll_name(n);
+    if (phys.empty()) return kHleModuleHandle;
+    LoadedModule* m = loader_.load_library(phys);
+    if (!m) return 0;
+    run_new_dll_inits();
+    return m->base;
+  };
+  h.proc_address = [this](uint64_t module, const std::string& name) -> uint64_t {
+    uint64_t p = 0;
+    if (module != kHleModuleHandle)
+      if (LoadedModule* m = loader_.module_at(module)) p = loader_.export_address(*m, name);
+    if (!p && Kernel::is_implemented(name)) p = kernel_.bind_import("kernel32.dll", name);
+    return p;
+  };
+}
+
+// Static TLS (__declspec(thread) / thread_local): give the module a TLS index,
+// copy its template into a fresh block, and publish the block array at
+// TEB.ThreadLocalStoragePointer (gs:[0x58]). Single thread for now.
+void Runtime::setup_static_tls(LoadedModule& m) {
+  if (!m.image.tls_rva) return;
+  const uint64_t dir = m.base + m.image.tls_rva;
+  const uint64_t start = mem_.read<uint64_t>(dir), end = mem_.read<uint64_t>(dir + 8);
+  const uint64_t index_va = mem_.read<uint64_t>(dir + 16);
+  const uint32_t zero_fill = mem_.read<uint32_t>(dir + 32);
+  const uint64_t tmpl = end > start ? end - start : 0;
+  if (tmpl > (64ull << 20)) throw LoaderError(m.name + ": implausible TLS template size");
+
+  const uint32_t index = static_cast<uint32_t>(tls_blocks_.size());
+  const uint64_t block = kernel_.heap().alloc(tmpl + zero_fill + 16, true);
+  if (tmpl) {
+    std::vector<uint8_t> bytes(tmpl);
+    mem_.read(start, bytes.data(), tmpl);
+    mem_.write(block, bytes.data(), tmpl);
+  }
+  tls_blocks_.push_back(block);
+  if (index_va) mem_.write<uint32_t>(index_va, index);
+
+  const uint64_t array = kernel_.heap().alloc(8 * tls_blocks_.size(), true);
+  for (size_t k = 0; k < tls_blocks_.size(); ++k) mem_.write<uint64_t>(array + 8 * k, tls_blocks_[k]);
+  mem_.write<uint64_t>(kTebBase + 0x58, array);
+}
+
+void Runtime::run_tls_callbacks(LoadedModule& m) {
+  if (!m.image.tls_rva) return;
+  uint64_t cb_list = mem_.read<uint64_t>(m.base + m.image.tls_rva + 24);
+  for (int n = 0; cb_list && n < 64; ++n, cb_list += 8) {
+    const uint64_t cb = mem_.read<uint64_t>(cb_list);
+    if (!cb) break;
+    std::string err;
+    if (!call_guest(cb, {m.base, 1, 0}, &err))
+      std::cerr << "[loader] TLS callback of " << m.name << " did not complete: " << err << " (continuing)\n";
+  }
+}
+
+void Runtime::run_new_dll_inits() {
+  // TLS setup + callbacks, then DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL),
+  // for DLLs not yet initialised, dependencies first.
+  const auto& order = loader_.init_order();
+  while (inits_done_ < order.size()) {
+    LoadedModule* m = order[inits_done_++];
+    setup_static_tls(*m);
+    run_tls_callbacks(*m);
+    if (!m->image.entry_rva) continue;
+    std::string err;
+    uint64_t ok = 0;
+    if (!call_guest(m->base + m->image.entry_rva, {m->base, 1, 0}, &err, &ok))
+      std::cerr << "[loader] DllMain of " << m->name << " did not complete: " << err << " (continuing)\n";
+    else if (!(ok & 0xFFFFFFFF))
+      std::cerr << "[loader] DllMain of " << m->name << " returned FALSE (continuing)\n";
+  }
 }
 
 void Runtime::load_executable(const std::filesystem::path& exe) {
@@ -24,6 +127,7 @@ void Runtime::load_executable(const std::filesystem::path& exe) {
   std::vector<std::filesystem::path> dirs = {exe.parent_path()};
   if (!system_libs_.empty()) dirs.push_back(system_libs_);
   loader_.set_search_paths(dirs);
+  kernel_.host.exe_name = exe.filename().string();
   load_image(file, exe.filename().string());
 }
 
@@ -34,7 +138,7 @@ void Runtime::load_image(const std::vector<uint8_t>& file, const std::string& na
 
   // Stack + thread environment block (GS-relative on Windows x64).
   mem_.map(kStackTop - kStackSize, kStackSize);
-  mem_.map(kTebBase, Memory::kPageSize);
+  mem_.map(kTebBase, kTebSize);
   mem_.write<uint64_t>(kTebBase + 0x08, kStackTop);               // StackBase
   mem_.write<uint64_t>(kTebBase + 0x10, kStackTop - kStackSize);  // StackLimit
   mem_.write<uint64_t>(kTebBase + 0x30, kTebBase);                // Self
@@ -44,23 +148,16 @@ void Runtime::load_image(const std::vector<uint8_t>& file, const std::string& na
   s.gs_base = kTebBase;
   s.gpr[RSP] = (kStackTop - 0x100) & ~0xFull;
 
-  // DllMain(hinstDLL, DLL_PROCESS_ATTACH, NULL) for each DLL, dependencies first.
-  for (LoadedModule* m : loader_.init_order()) {
-    if (!m->image.entry_rva) continue;
-    std::string err;
-    uint64_t ok = 0;
-    if (!call_guest(m->base + m->image.entry_rva, {m->base, 1, 0}, &err, &ok))
-      std::cerr << "[loader] DllMain of " << m->name << " did not complete: " << err << " (continuing)\n";
-    else if (!(ok & 0xFFFFFFFF))
-      std::cerr << "[loader] DllMain of " << m->name << " returned FALSE (continuing)\n";
-  }
+  setup_static_tls(main);  // the executable gets TLS index 0, as on Windows
+  run_new_dll_inits();
+  run_tls_callbacks(main);
 
   s.gpr[RSP] = (kStackTop - 0x100) & ~0xFull;
   cpu_.push64(Kernel::kExitThunk);  // returning from the entry point ends the run
   s.rip = main.base + image_.entry_rva;
 }
 
-bool Runtime::call_guest(uint64_t fn, std::initializer_list<uint64_t> args, std::string* err, uint64_t* result) {
+bool Runtime::call_guest(uint64_t fn, const std::vector<uint64_t>& args, std::string* err, uint64_t* result) {
   static const Reg kArgRegs[] = {RCX, RDX, R8, R9};
   const CpuState saved = cpu_.state();
   auto& s = cpu_.state();

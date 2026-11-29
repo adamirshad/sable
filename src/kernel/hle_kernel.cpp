@@ -7,6 +7,9 @@
 #include <unordered_map>
 
 namespace sable {
+
+void register_win32_hle(std::unordered_map<std::string, HleFn>& table);
+
 namespace {
 
 using Clock = std::chrono::steady_clock;
@@ -61,7 +64,8 @@ uint64_t hle_return_one(Kernel&, X64Interpreter&) { return 1; }
 uint64_t hle_return_zero(Kernel&, X64Interpreter&) { return 0; }
 
 const std::unordered_map<std::string, HleFn>& table() {
-  static const std::unordered_map<std::string, HleFn> t = {
+  static const std::unordered_map<std::string, HleFn> t = [] {
+    std::unordered_map<std::string, HleFn> m = {
       {"ExitProcess", hle_ExitProcess},
       {"OutputDebugStringA", hle_OutputDebugStringA},
       {"GetTickCount64", hle_GetTickCount64},
@@ -72,7 +76,10 @@ const std::unordered_map<std::string, HleFn>& table() {
       {"GetCurrentThreadId", hle_return_one},
       {"GetCurrentProcessId", hle_return_one},
       {"Sleep", hle_return_zero},
-  };
+    };
+    register_win32_hle(m);  // hle_win32.cpp
+    return m;
+  }();
   return t;
 }
 
@@ -84,6 +91,28 @@ Kernel::Kernel(Memory& mem) : mem_(mem) {
 }
 
 bool Kernel::is_implemented(const std::string& name) { return table().count(name) != 0; }
+
+uint64_t Kernel::alloc_string(const std::string& s) {
+  const uint64_t p = heap_.alloc(s.size() + 1, true);
+  mem_.write(p, s.data(), s.size());
+  return p;
+}
+
+uint64_t Kernel::alloc_wstring(const std::string& s) {
+  const uint64_t p = heap_.alloc((s.size() + 1) * 2, true);
+  for (size_t k = 0; k < s.size(); ++k) mem_.write<uint16_t>(p + 2 * k, static_cast<unsigned char>(s[k]));
+  return p;
+}
+
+std::string Kernel::read_wstring(uint64_t addr, size_t max_len) const {
+  std::string s;
+  for (size_t k = 0; k < max_len; ++k) {
+    const uint16_t c = mem_.read<uint16_t>(addr + 2 * k);
+    if (!c) break;
+    s.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+  }
+  return s;
+}
 
 uint64_t Kernel::bind_import(const std::string& dll, const std::string& name) {
   if (thunks_.size() >= kMaxThunks) throw std::runtime_error("too many imports");

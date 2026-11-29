@@ -53,6 +53,12 @@ class ModuleLoader {
 
   static std::string physical_dll_name(const std::string& import_name);
 
+  // Runtime lookups (GetModuleHandle / LoadLibrary / GetProcAddress)
+  LoadedModule* find_loaded(const std::string& lower_name) const;
+  LoadedModule* load_library(const std::string& lower_name) { return find_or_load(lower_name); }
+  LoadedModule* module_at(uint64_t base) const;
+  uint64_t export_address(LoadedModule& m, const std::string& name) { return resolve_export(m, false, 0, name, 0); }
+
  private:
   LoadedModule* find_or_load(const std::string& lower_name);
   LoadedModule& add_module(const std::vector<uint8_t>& file, const std::string& name,

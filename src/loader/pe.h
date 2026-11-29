@@ -56,6 +56,7 @@ struct PeImage {
   std::vector<PeImport> imports;
   std::vector<PeExport> exports;
   std::vector<PeReloc> relocs;
+  uint32_t tls_rva = 0;  // IMAGE_TLS_DIRECTORY64, read from mapped memory (its pointers are relocated)
 };
 
 constexpr uint16_t kMachineAmd64 = 0x8664;

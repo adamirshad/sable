@@ -14,6 +14,7 @@
 #include "tools/demo_pe.h"
 #include "tools/pe_builder.h"
 #include "core/module_loader.h"
+#include "kernel/guest_heap.h"
 
 #include <filesystem>
 #include <fstream>
@@ -379,6 +380,146 @@ TEST(loader_two_folders_dll_exports_relocation_dllmain) {
   rt2.load_executable(root / "game" / "game.exe");
   CHECK(rt2.loader().native_imports() == 0);
   fs::remove_all(root);
+}
+
+// Mimics MSVC C runtime start-up plus common kernel32 calls. Each step adds to
+// EBX; the exit code is the total, so a wrong step shows up as a wrong number.
+TEST(hle_crt_startup_heap_tls_modules) {
+  PeBuilder b("crt.exe", 0x140000000, false);
+  for (const char* f : {"_initterm", "_initterm_e", "__p___argc", "exit"}) b.add_import("api-ms-win-crt-runtime-l1-1-0.dll", f);
+  for (const char* f : {"malloc", "free"}) b.add_import("api-ms-win-crt-heap-l1-1-0.dll", f);
+  for (const char* f : {"SetLastError", "GetLastError", "TlsAlloc", "TlsSetValue", "TlsGetValue",
+                        "InitializeCriticalSectionAndSpinCount", "GetModuleHandleW", "LoadLibraryW", "GetProcAddress"})
+    b.add_import("KERNEL32.dll", f);
+  b.finish_imports();
+  const uint32_t counter = b.add_zeros(4, 4);
+  const uint32_t cs = b.add_zeros(40, 8);
+  const uint16_t wk32[] = {'k', 'e', 'r', 'n', 'e', 'l', '3', '2', '.', 'd', 'l', 'l', 0};
+  const uint32_t k32 = b.add_data(wk32, sizeof wk32, 2);
+  const uint32_t fname = b.add_string("GetTickCount64");
+
+  auto inc_counter = [&] {
+    const uint32_t at = b.here();
+    b.emit({0xFF, 0x05});  // inc dword [rip+counter]
+    b.rel32(counter);
+    b.emit({0xC3});
+    return at;
+  };
+  const uint32_t init1 = inc_counter(), init2 = inc_counter();
+  const uint32_t init_e = b.here();
+  b.emit({0x31, 0xC0, 0xC3});  // xor eax, eax; ret
+  const uint32_t tbl = b.add_code_pointer(init1);
+  b.add_code_pointer(init2);
+  const uint32_t etbl = b.add_code_pointer(init_e);
+
+  auto call = [&](const char* fn) {
+    b.emit({0xFF, 0x15});
+    b.rel32(b.iat(fn));
+  };
+  b.set_entry(b.here());
+  b.emit({0x48, 0x83, 0xEC, 0x28});                  // sub rsp, 0x28
+  b.emit({0x48, 0x8D, 0x0D}); b.rel32(tbl);          // lea rcx, [tbl]
+  b.emit({0x48, 0x8D, 0x15}); b.rel32(tbl + 16);     // lea rdx, [tbl_end]
+  call("_initterm");
+  b.emit({0x48, 0x8D, 0x0D}); b.rel32(etbl);
+  b.emit({0x48, 0x8D, 0x15}); b.rel32(etbl + 8);
+  call("_initterm_e");
+  b.emit({0x8B, 0x1D}); b.rel32(counter);            // mov ebx, [counter]          = 2
+  call("__p___argc");
+  b.emit({0x03, 0x18});                              // add ebx, [rax]   (argc)      = 3
+  b.emit({0xB9, 0x40, 0x00, 0x00, 0x00});            // mov ecx, 64
+  call("malloc");
+  b.emit({0xC7, 0x00, 0x2A, 0x00, 0x00, 0x00});      // mov dword [rax], 42  (heap is writable)
+  b.emit({0x48, 0x89, 0xC1});                        // mov rcx, rax
+  call("free");
+  b.emit({0xB9, 0x05, 0x00, 0x00, 0x00});            // mov ecx, 5
+  call("SetLastError");
+  call("GetLastError");
+  b.emit({0x01, 0xC3});                              // add ebx, eax                 = 8
+  call("TlsAlloc");
+  b.emit({0x41, 0x89, 0xC4});                        // mov r12d, eax
+  b.emit({0x44, 0x89, 0xE1, 0xBA, 0x07, 0x00, 0x00, 0x00});  // mov ecx, r12d; mov edx, 7
+  call("TlsSetValue");
+  b.emit({0x44, 0x89, 0xE1});
+  call("TlsGetValue");
+  b.emit({0x01, 0xC3});                              //                              = 15
+  b.emit({0x48, 0x8D, 0x0D}); b.rel32(cs);
+  b.emit({0xBA, 0x00, 0x04, 0x00, 0x00});
+  call("InitializeCriticalSectionAndSpinCount");
+  b.emit({0x01, 0xC3});                              //                              = 16
+  b.emit({0x31, 0xC9});
+  call("GetModuleHandleW");                          // NULL -> our own image base
+  b.emit({0x48, 0xB9, 0x00, 0x00, 0x00, 0x40, 0x01, 0x00, 0x00, 0x00});  // mov rcx, 0x140000000
+  b.emit({0x48, 0x39, 0xC8, 0x0F, 0x94, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC3});  // cmp; sete; movzx; add = 17
+  b.emit({0x48, 0x8D, 0x0D}); b.rel32(k32);
+  call("LoadLibraryW");
+  b.emit({0x48, 0x89, 0xC1});
+  b.emit({0x48, 0x8D, 0x15}); b.rel32(fname);
+  call("GetProcAddress");                            // kernel32!GetTickCount64 (emulated)
+  b.emit({0x48, 0x85, 0xC0, 0x0F, 0x95, 0xC0, 0x0F, 0xB6, 0xC0, 0x01, 0xC3});  // test; setne; add = 18
+  b.emit({0x89, 0xD9});                              // mov ecx, ebx
+  call("exit");
+  b.emit({0xF4});
+
+  Runtime rt;
+  rt.load_image(b.build(), "crt.exe");
+  RunResult r = rt.run({});
+  if (r.last == StepResult::Fault) std::printf("    %s\n", r.error.c_str());
+  CHECK(r.exited);
+  CHECK(r.exit_code == 18);
+  CHECK(rt.kernel().missing_imports_called() == 0);
+}
+
+// thread_local access as MSVC compiles it: gs:[0x58] -> TLS array, indexed by _tls_index.
+TEST(loader_static_tls_and_callbacks) {
+  PeBuilder b("tls.exe", 0x140000000, false);
+  b.add_import("KERNEL32.dll", "ExitProcess");
+  b.finish_imports();
+  const uint32_t counter = b.add_zeros(4, 4);
+  const uint32_t tls_index = b.add_zeros(4, 4);
+  const uint32_t tmpl_value = 21;
+  const uint32_t tmpl = b.add_data(&tmpl_value, 4, 8);
+  const uint32_t cb = b.here();
+  b.emit({0xFF, 0x05});  // TLS callback: inc dword [rip+counter]; ret
+  b.rel32(counter);
+  b.emit({0xC3});
+  const uint32_t cbs = b.add_code_pointer(cb);
+  b.add_zeros(8, 8);  // NULL terminator
+  b.set_tls(tmpl, 4, 12, tls_index, cbs);
+
+  b.set_entry(b.here());
+  b.emit({0x48, 0x83, 0xEC, 0x28});
+  b.emit({0x8B, 0x05});                                            // mov eax, [rip+_tls_index]
+  b.rel32(tls_index);
+  b.emit({0x65, 0x48, 0x8B, 0x0C, 0x25, 0x58, 0x00, 0x00, 0x00});  // mov rcx, gs:[0x58]
+  b.emit({0x48, 0x8B, 0x0C, 0xC1});                                // mov rcx, [rcx+rax*8]
+  b.emit({0x8B, 0x19});                                            // mov ebx, [rcx]      = 21
+  b.emit({0x03, 0x1D});                                            // add ebx, [counter]  = 22
+  b.rel32(counter);
+  b.emit({0x89, 0xD9, 0xFF, 0x15});                                // mov ecx, ebx; call ExitProcess
+  b.rel32(b.iat("ExitProcess"));
+  b.emit({0xF4});
+
+  Runtime rt;
+  rt.load_image(b.build(), "tls.exe");
+  RunResult r = rt.run({});
+  if (r.last == StepResult::Fault) std::printf("    %s\n", r.error.c_str());
+  CHECK(r.exit_code == 22);
+}
+
+TEST(guest_heap_reuse_and_realloc) {
+  Memory m;
+  GuestHeap h(m);
+  const uint64_t a = h.alloc(100, false);
+  m.write<uint32_t>(a, 0xABCD);
+  const uint64_t b = h.realloc(a, 5000);
+  CHECK(b != a);
+  CHECK(m.read<uint32_t>(b) == 0xABCD);
+  CHECK(h.size_of(b) == 5000);
+  const uint64_t c = h.alloc(100, true);  // reuses a's freed 128-byte block, zeroed
+  CHECK(c == a);
+  CHECK(m.read<uint32_t>(c) == 0);
+  CHECK((h.alloc_pages(10) & 0xFFFF) == 0);
 }
 
 TEST(loader_api_set_names) {

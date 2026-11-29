@@ -37,6 +37,7 @@ class Runtime {
   static constexpr uint64_t kStackSize = 1 << 20;
   static constexpr uint64_t kTebBase = 0x6FFF0000;
   static constexpr uint64_t kMaxGuestCallSteps = 200'000'000;
+  static constexpr uint64_t kTebSize = 0x2000;  // includes the 64 TLS slots at +0x1480
 
   Runtime();
 
@@ -47,8 +48,11 @@ class Runtime {
   void load_image(const std::vector<uint8_t>& file, const std::string& name = "main.exe");
 
   // Calls guest code with the Windows x64 ABI and waits for it to return.
-  bool call_guest(uint64_t fn, std::initializer_list<uint64_t> args, std::string* err = nullptr,
+  bool call_guest(uint64_t fn, const std::vector<uint64_t>& args, std::string* err = nullptr,
                   uint64_t* result = nullptr);
+
+  // Handle returned for emulated system DLLs (kernel32, API sets...).
+  static constexpr uint64_t kHleModuleHandle = 0x7FFC0000;
   RunResult run(const RunOptions& opts);
 
   Memory& memory() { return mem_; }
@@ -66,6 +70,12 @@ class Runtime {
   ModuleLoader loader_{mem_, kernel_};
   PeImage image_;
   std::filesystem::path system_libs_;
+  void install_kernel_host();
+  void run_new_dll_inits();
+  void setup_static_tls(LoadedModule& m);
+  void run_tls_callbacks(LoadedModule& m);
+  std::vector<uint64_t> tls_blocks_;  // per-module static TLS blocks, indexed by _tls_index
+  size_t inits_done_ = 0;
 };
 
 }  // namespace sable

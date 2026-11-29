@@ -32,11 +32,15 @@ Games hit these within the first few thousand instructions:
 - [ ] Block cache, invalidation on self-modifying code
 
 ## M3: OS layer
-- [ ] Virtual memory (`VirtualAlloc`/`VirtualFree`/`VirtualProtect`), heaps
+- [x] Basic virtual memory (`VirtualAlloc`/`VirtualFree`/`VirtualProtect`) and heaps (no protection or release yet)
 - [ ] Threads, TLS, events/mutexes/semaphores, waits (many guest threads mapped onto host threads)
 - [ ] File I/O mapped onto the game folder
 - [x] DLL loading from the game folder and a user-chosen system libraries folder: exports, forwarders, base relocations, DllMain
-- [ ] TLS callbacks and static TLS for loaded DLLs; `GetModuleHandle`/`GetProcAddress`/`LoadLibrary` over loaded modules
+- [x] Static TLS (`thread_local`) and TLS callbacks for the executable and DLLs
+- [x] `GetModuleHandle` / `GetProcAddress` / `LoadLibrary` over loaded and emulated modules
+- [x] C runtime start-up (`_initterm`, argc/argv, atexit...), process heap, `VirtualAlloc`, last-error, TLS/FLS slots, SLists, console output
+- [x] Milestone: a complete real-world Rust/MSVC console program runs to completion (~280k instructions)
+- [ ] Command-line arguments and environment for the guest
 - [ ] GDK runtime (`XGameRuntime*`, `XUser*`, `XTaskQueue*`, `XGameSave*`) implemented from the public GDK documentation
 
 ## M4: GPU

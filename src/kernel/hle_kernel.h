@@ -10,17 +10,31 @@
 // compatibility report lists them so contributors know what to implement next.
 #pragma once
 #include <cstdint>
+#include <functional>
 #include <ostream>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "core/memory.h"
 #include "cpu/x64_interpreter.h"
+#include "kernel/guest_heap.h"
 
 namespace sable {
 
 class Kernel;
 using HleFn = uint64_t (*)(Kernel&, X64Interpreter&);
+
+// Services the kernel needs from the runtime that owns it.
+struct KernelHost {
+  // Call guest code (Windows x64 ABI); false if it didn't return normally.
+  std::function<bool(uint64_t fn, std::vector<uint64_t> args, uint64_t* result)> call;
+  std::function<uint64_t(const std::string& name)> module_handle;  // "" = main executable
+  std::function<uint64_t(const std::string& name)> load_library;   // loads + runs DllMain; 0 if missing
+  std::function<uint64_t(uint64_t module, const std::string& name)> proc_address;
+  uint64_t teb = 0;
+  std::string exe_name = "game.exe";
+};
 
 class Kernel {
  public:
@@ -55,6 +69,20 @@ class Kernel {
 
   bool verbose = false;
 
+  // ---- state used by the HLE handlers
+  KernelHost host;
+  GuestHeap& heap() { return heap_; }
+  uint64_t process_heap = 0x7FFD0000;  // pseudo handle returned by GetProcessHeap
+  uint64_t argc_ptr = 0, argv_ptr = 0, env_ptr = 0, wenv_ptr = 0, commode_ptr = 0, wargv_ptr = 0;
+  uint64_t tls_used = 0;              // bitmap of TlsAlloc slots (64)
+  std::vector<uint64_t> fls_slots;    // FlsAlloc values (single thread)
+  std::vector<bool> fls_used;
+  std::unordered_map<std::string, uint64_t> named_statics;  // lazily allocated guest globals
+  bool output_at_line_start = true;
+  uint64_t alloc_string(const std::string& s);      // NUL-terminated, on the guest heap
+  uint64_t alloc_wstring(const std::string& s);     // UTF-16LE (ASCII input)
+  std::string read_wstring(uint64_t addr, size_t max_len = 4096) const;
+
  private:
   struct Thunk {
     std::string dll, name;
@@ -62,6 +90,7 @@ class Kernel {
     uint64_t calls = 0;
   };
   Memory& mem_;
+  GuestHeap heap_{mem_};
   std::vector<Thunk> thunks_;
   std::vector<std::string> debug_output_;
   bool exited_ = false;

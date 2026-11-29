@@ -155,6 +155,17 @@ void ModuleLoader::resolve_imports(LoadedModule& m) {
   }
 }
 
+LoadedModule* ModuleLoader::find_loaded(const std::string& name) const {
+  auto it = loaded_.find(name);
+  return it == loaded_.end() ? nullptr : it->second;
+}
+
+LoadedModule* ModuleLoader::module_at(uint64_t base) const {
+  for (const auto& m : modules_)
+    if (m->base == base) return m.get();
+  return nullptr;
+}
+
 void ModuleLoader::print_report(std::ostream& os) const {
   os << "Modules: " << modules_.size() << " loaded, " << native_imports_ << " imports linked to real DLLs\n";
   for (const auto& m : modules_) {
