@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 #include "core/runtime.h"
 
+#include <algorithm>
 #include <cctype>
 #include <cstdio>
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <sstream>
 
 #include "loader/game_package.h"
 
@@ -18,6 +20,20 @@ std::string normalize_module_name(std::string n) {
   for (auto& ch : n) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
   if (n.find('.') == std::string::npos) n += ".dll";
   return n;
+}
+
+// dir/name; on case-sensitive volumes falls back to an entry differing only in (ASCII) case.
+std::filesystem::path child_ignoring_case(const std::filesystem::path& dir, const std::string& name) {
+  std::error_code ec;
+  if (std::filesystem::exists(dir / name, ec)) return dir / name;
+  auto same = [](const std::string& a, const std::string& b) {
+    return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [](unsigned char x, unsigned char y) {
+             return std::tolower(x) == std::tolower(y);
+           });
+  };
+  for (std::filesystem::directory_iterator it(dir, ec), end; !ec && it != end; it.increment(ec))
+    if (same(it->path().filename().string(), name)) return it->path();
+  return dir / name;
 }
 }  // namespace
 
@@ -53,15 +69,33 @@ void Runtime::install_kernel_host() {
     return m->base;
   };
   h.host_path = [this](const std::string& guest) -> std::string {
-    if (game_dir_.empty() || guest.size() < 3) return {};
-    if (std::tolower(static_cast<unsigned char>(guest[0])) != 'g' || guest[1] != ':' ||
-        (guest[2] != '\\' && guest[2] != '/'))
-      return {};
-    std::string rel = guest.substr(3);
-    for (auto& ch : rel)
+    if (game_dir_.empty() || guest.empty()) return {};
+    std::string p = guest;
+    for (auto& ch : p)
       if (ch == '\\') ch = '/';
-    if (rel.find("..") != std::string::npos) return {};  // stay inside the game folder
-    return (game_dir_ / rel).string();
+    if (p.rfind("//?/", 0) == 0) p = p.substr(4);
+    if (p.size() >= 2 && p[1] == ':') {
+      if (std::tolower(static_cast<unsigned char>(p[0])) != 'g') return {};
+      p = p.substr(2);
+    } else if (p.rfind("//", 0) == 0) {
+      return {};  // UNC and device paths
+    }
+    if (p.find(':') != std::string::npos) return {};  // alternate data streams
+    // The current directory is always G:\, so relative paths start at the game folder too.
+    std::vector<std::string> parts;
+    std::stringstream ss(p);
+    for (std::string part; std::getline(ss, part, '/');) {
+      if (part.empty() || part == ".") continue;
+      if (part != "..") {
+        parts.push_back(part);
+        continue;
+      }
+      if (parts.empty()) return {};  // stay inside the game folder
+      parts.pop_back();
+    }
+    std::filesystem::path host = game_dir_;
+    for (const auto& part : parts) host = child_ignoring_case(host, part);
+    return host.string();
   };
   h.image_for_pc = [this](uint64_t pc, uint64_t* base, uint64_t* pdata, uint32_t* size) {
     for (const auto& m : loader_.modules())
@@ -151,6 +185,7 @@ void Runtime::load_executable(const std::filesystem::path& exe) {
   loader_.set_search_paths(dirs);
   kernel_.host.exe_name = exe.filename().string();
   game_dir_ = exe.parent_path();
+  kernel_.host.title_id = read_title_id(game_dir_);
   load_image(file, exe.filename().string());
 }
 

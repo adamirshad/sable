@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <memory>
 #include <ostream>
 #include <string>
 #include <unordered_map>
@@ -25,6 +26,9 @@
 namespace sable {
 
 class Kernel;
+struct OpenFile;   // hle_file.cpp
+struct FindState;  // hle_file.cpp
+struct GdkState;   // hle_gdk.cpp
 using HleFn = uint64_t (*)(Kernel&, X64Interpreter&);
 
 // Services the kernel needs from the runtime that owns it.
@@ -40,6 +44,7 @@ struct KernelHost {
   std::function<std::string(const std::string& guest_path)> host_path;
   uint64_t teb = 0;
   std::string exe_name = "game.exe";
+  uint32_t title_id = 0;  // from MicrosoftGame.config; 0 if unknown
 };
 
 class Kernel {
@@ -50,7 +55,8 @@ class Kernel {
   static constexpr uint64_t kExitThunk = kThunkBase;                         // return address of the entry point
   static constexpr uint64_t kCallReturnThunk = kThunkBase + kThunkStride;   // return address of host->guest calls
   static constexpr uint64_t kThreadExitThunk = kThunkBase + 2 * kThunkStride;  // return address of thread start routines
-  static constexpr size_t kFirstImportThunk = 3;
+  static constexpr uint64_t kContinuationThunk = kThunkBase + 3 * kThunkStride;  // resumes GuestThread::continuations
+  static constexpr size_t kFirstImportThunk = 4;
 
   explicit Kernel(Memory& mem);
 
@@ -94,9 +100,19 @@ class Kernel {
   // GDK runtime: interfaces the title asked QueryApiImpl for ("{provider} {interface}" -> count)
   std::map<std::string, uint64_t> gdk_requests;
   bool gdk_initialized = false;
+  std::shared_ptr<GdkState> gdk;
+  std::unordered_map<uint64_t, std::shared_ptr<OpenFile>> files;  // by handle, or by guest FILE*
+  std::unordered_map<uint64_t, std::shared_ptr<FindState>> finds;  // FindFirstFile handles
+
+  // Both are for use as `return k.run_guest(...)` from a handler. The calling
+  // guest thread runs normally meanwhile (it can block and be switched away
+  // from), and the handler's caller gets what `then` returns.
+  using Then = std::function<uint64_t(uint64_t rax)>;
+  uint64_t run_guest(X64Interpreter& cpu, uint64_t fn, const std::vector<uint64_t>& args, Then then);  // max 4 args
+  uint64_t block_then(X64Interpreter& cpu, Wait wait, Then then);
   uint64_t alloc_string(const std::string& s);      // NUL-terminated, on the guest heap
   uint64_t alloc_wstring(const std::string& s);     // UTF-16LE (ASCII input)
-  std::string read_wstring(uint64_t addr, size_t max_len = 4096) const;
+  std::string read_wstring(uint64_t addr, size_t max_len = 4096) const;  // as UTF-8
 
  private:
   struct Thunk {

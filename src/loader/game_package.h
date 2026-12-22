@@ -7,6 +7,7 @@
 //   * an XVD/XVC container - detected and rejected with an explanation, since
 //     its contents are encrypted and Sable ships no keys.
 #pragma once
+#include <cstdint>
 #include <filesystem>
 #include <string>
 
@@ -22,6 +23,7 @@ struct GamePackage {
 };
 
 GamePackage resolve_game(const std::filesystem::path& input);
+uint32_t read_title_id(const std::filesystem::path& game_folder);  // <TitleId> in MicrosoftGame.config, or 0
 bool file_is_xvd(const std::filesystem::path& p);
 const char* to_string(InputKind k);
 

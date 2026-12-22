@@ -9,6 +9,7 @@
 #pragma once
 #include <chrono>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -38,7 +39,7 @@ struct KObject {
   uint32_t thread_id = 0;                       // threads
 };
 
-enum class WaitKind { None, Objects, Sleep, CritSec, SrwExclusive, SrwShared, CondVar, Address };
+enum class WaitKind { None, Objects, Sleep, CritSec, SrwExclusive, SrwShared, CondVar, Address, Poll };
 
 struct Wait {
   WaitKind kind = WaitKind::None;
@@ -53,11 +54,22 @@ struct Wait {
   uint64_t compare = 0;  // WaitOnAddress: value the guest is waiting to change
   int size = 0;
   bool woken = false, timed_out = false;
+  // Poll: satisfied when this returns true. It owns the deadline: it may update
+  // has_deadline/deadline to say when it wants to be asked again.
+  std::function<bool(Wait&)> poll;
 
   void set_timeout_ms(uint32_t ms);  // 0xFFFFFFFF = INFINITE
 };
 
 enum class ThreadState { Ready, Blocked, Suspended, Exited };
+
+// Host code to resume when a guest callback returns or a wait completes
+// (see Kernel::run_guest / Kernel::block_then). `rax` is the callback's return value.
+struct Continuation {
+  uint64_t resume_rsp = 0;    // RSP when the continuation thunk is reached
+  uint64_t original_rsp = 0;  // RSP to restore: points at the original caller's return address
+  std::function<uint64_t(uint64_t rax)> fn;
+};
 
 struct GuestThread {
   uint32_t id = 0;
@@ -69,6 +81,8 @@ struct GuestThread {
   uint32_t suspend_count = 0;
   uint32_t exit_code = 0x103;  // STILL_ACTIVE
   std::vector<uint64_t> fls;   // fiber-local storage values
+  std::vector<Continuation> continuations;
+  bool background = false;     // Sable's own service threads don't keep the process alive
 };
 
 struct TlsTemplate {
@@ -92,6 +106,7 @@ class ThreadManager {
   uint64_t create_object(const KObject& o);
   KObject* object(uint64_t h);
   void close(uint64_t h);
+  bool is_signaled(uint64_t h, uint32_t tid);  // without acquiring it; false for unknown handles
 
   // Evaluates `w` for thread `t`; if satisfiable, takes ownership (resets
   // auto-reset events, acquires mutexes/locks...) and stores the API result.

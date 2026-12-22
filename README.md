@@ -113,6 +113,8 @@ src/
   loader/   pe.*            PE32+ parser/mapper with bounds-checked reads
             game_package.*  folder / exe / XVD detection, MicrosoftGame.config
   kernel/   hle_kernel.*    import thunks -> C++ handlers (Windows x64 ABI)
+            hle_file.cpp    file access on the read-only game drive (G:\)
+            hle_gdk.cpp     GDK runtime: XTaskQueue, XAsync, XSystem, XGame
   gpu/      display_metal.mm  Cocoa + MetalKit window
   tools/    pe_builder.*    writes PE32+ executables/DLLs (tests, demo)
             demo_pe.*       builds the self-test executable

@@ -147,6 +147,11 @@ bool ThreadManager::signaled_for(const KObject& o, uint32_t tid) const {
   return true;
 }
 
+bool ThreadManager::is_signaled(uint64_t h, uint32_t tid) {
+  const KObject* o = object(h);
+  return o && signaled_for(*o, tid);
+}
+
 void ThreadManager::acquire(KObject& o, uint32_t tid) {
   switch (o.type) {
     case ObjType::Event:
@@ -224,6 +229,10 @@ bool ThreadManager::try_wait(GuestThread& t, Wait& w, uint64_t* result) {
       if (!try_lock(w.addr, true, w.kind == WaitKind::SrwShared, t.id)) return false;
       *result = 0;
       return true;
+    case WaitKind::Poll:
+      if (!w.poll(w)) return false;
+      *result = 0;
+      return true;
     case WaitKind::CondVar:
       if (!w.woken && expired) w.woken = w.timed_out = true;
       if (!w.woken) return false;
@@ -273,13 +282,13 @@ ThreadManager::Sched ThreadManager::schedule(X64Interpreter& cpu) {
 
   const size_t n = threads_.size();
   for (;;) {
-    bool any_alive = false, have_deadline = false;
+    bool any_alive = false, have_deadline = false;  // any_alive: threads of the title itself
     SteadyClock::time_point earliest = SteadyClock::time_point::max();
     for (size_t k = 1; k <= n; ++k) {  // round robin, current thread last
       const size_t idx = (cur_ + k) % n;
       GuestThread& t = *threads_[idx];
       if (t.state == ThreadState::Exited) continue;
-      any_alive = true;
+      any_alive = any_alive || !t.background;
       if (t.state == ThreadState::Blocked) {
         uint64_t res = 0;
         if (try_wait(t, t.wait, &res)) {

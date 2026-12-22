@@ -226,6 +226,7 @@ uint64_t hle_ReleaseSemaphore(Kernel& k, X64Interpreter& c) {
 }
 
 uint64_t hle_CloseHandle(Kernel& k, X64Interpreter& c) {
+  k.files.erase(arg(c, 0));
   k.threads().close(arg(c, 0));
   return 1;
 }
@@ -234,6 +235,11 @@ uint64_t hle_CloseHandle(Kernel& k, X64Interpreter& c) {
 uint64_t hle_DuplicateHandle(Kernel& k, X64Interpreter& c) {
   uint64_t h = arg(c, 1);
   if (h == ~0ull - 1 && k.threads().current()) h = k.threads().current()->handle;
+  if (auto f = k.files.find(h); f != k.files.end()) {  // both handles share one file position
+    const std::shared_ptr<OpenFile> file = f->second;
+    h = make_event(k, true, true);
+    k.files[h] = file;
+  }
   if (arg(c, 3)) k.memory().write<uint64_t>(arg(c, 3), h);
   return 1;
 }

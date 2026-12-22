@@ -36,13 +36,14 @@ Games hit these within the first few thousand instructions:
 
 ## M3: OS layer
 - [x] Basic virtual memory (`VirtualAlloc`/`VirtualFree`/`VirtualProtect`) and heaps (no protection or release yet)
-- [ ] Threads, TLS, events/mutexes/semaphores, waits (many guest threads mapped onto host threads)
 - [x] C locale + stdio stream objects, kernel object handles (events/mutexes/semaphores; waits return signalled until threads exist), RtlCaptureContext, RtlLookupFunctionEntry, registry (empty)
 - [x] Lazy guest memory: reserved address space only uses host RAM when touched
 - [x] Xbox `XMemAlloc`/`XMemVirtualAlloc`
-- [ ] File I/O mapped onto the game folder (G:\ is mounted; only attribute queries so far)
+- [x] File I/O on the game folder, mounted read-only as G:\: `CreateFile`/`ReadFile` (including overlapped), seeking, sizes, attributes, directory searches, basic C stdio (`fopen`/`fread`/`fseek`...)
+- [ ] I/O completion ports, `ReadFileEx`, and writable storage (saves, temporary files)
 - [x] Emulated `xgameruntime.dll` loader entry points (`InitializeApiImplEx2`, `QueryApiImpl`, `XErrorReport`); every requested interface is logged in the run report
-- [ ] **GDK interfaces** behind `QueryApiImpl` (XUser, XTaskQueue, XGameSave...), in the order titles request them
+- [x] **GDK interfaces** behind `QueryApiImpl`: XTaskQueue, XAsync, XThread, XSystem, XGame, XGameRuntimeFeature
+- [ ] More GDK interfaces (XUser, XGameSave, XPackage, XStore...), in the order titles request them
 - [x] **Threads**: guest threads with their own stacks, TEBs and static TLS, cooperatively scheduled on one host thread (time slices + blocking); real waits on events/mutexes/semaphores/threads, critical sections, SRW locks, condition variables, WaitOnAddress; deadlock detection
 - [x] C maths library on host libm (40+ functions, XMM argument passing)
 - [ ] `printf` family (`__stdio_common_v*printf*`), `rand_s`, geo/locale names
@@ -54,7 +55,6 @@ Games hit these within the first few thousand instructions:
 - [x] C runtime start-up (`_initterm`, argc/argv, atexit...), process heap, `VirtualAlloc`, last-error, TLS/FLS slots, SLists, console output
 - [x] Milestone: a complete real-world Rust/MSVC console program runs to completion (~280k instructions)
 - [ ] Command-line arguments and environment for the guest
-- [ ] GDK runtime (`XGameRuntime*`, `XUser*`, `XTaskQueue*`, `XGameSave*`) implemented from the public GDK documentation
 
 ## M4: GPU
 - [ ] Capture the D3D12 API surface used by games (via HLE of the D3D12 interface)

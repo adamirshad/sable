@@ -759,6 +759,345 @@ TEST(gdk_runtime_loader_entry_points) {
   CHECK(rt.kernel().gdk_requests.count("{12345678-9ABC-DEF0-0102-030405060708} {12345678-9ABC-DEF0-0102-030405060708}") == 1);
 }
 
+// Runs guest code on the main thread, with thread switching, until it returns.
+struct GuestCaller {
+  Runtime rt;
+  uint64_t halt = 0;
+  GuestCaller() {
+    rt.load_image(build_demo_pe("x", 0));
+    halt = code({0xF4});
+  }
+  uint64_t zeros(uint64_t n) { return rt.kernel().heap().alloc(n, true); }
+  uint64_t code(const std::vector<uint8_t>& b) {
+    const uint64_t p = zeros(b.size());
+    rt.memory().write(p, b.data(), b.size());
+    return p;
+  }
+  uint64_t call(uint64_t fn, const std::vector<uint64_t>& args = {}) {
+    static const Reg regs[] = {RCX, RDX, R8, R9};
+    auto& s = rt.cpu().state();
+    const uint64_t rsp = s.gpr[RSP] = Runtime::kStackTop - 0x1000;
+    for (size_t k = 0; k < args.size(); ++k) {
+      if (k < 4) s.gpr[regs[k]] = args[k];
+      else rt.memory().write<uint64_t>(rsp + 8 * k, args[k]);
+    }
+    rt.cpu().push64(halt);
+    s.rip = fn;
+    const RunResult r = rt.run({});
+    if (!r.error.empty()) std::printf("    %s\n", r.error.c_str());
+    CHECK(r.last == StepResult::Halt && !r.deadlock && !r.hit_step_limit);
+    return rt.cpu().state().gpr[RAX];
+  }
+  uint64_t hle(const char* fn, const std::vector<uint64_t>& args = {}) {
+    return call(rt.kernel().bind_import("test", fn), args);
+  }
+  uint32_t u32(uint64_t p) { return rt.memory().read<uint32_t>(p); }
+  uint64_t u64(uint64_t p) { return rt.memory().read<uint64_t>(p); }
+};
+
+TEST(files_on_the_game_drive) {
+  namespace fs = std::filesystem;
+  const fs::path root = fs::temp_directory_path() / ("sable_files_" + std::to_string(::getpid()));
+  fs::remove_all(root);
+  fs::create_directories(root / "game" / "Data");
+  auto put = [&](const fs::path& p, const std::string& text) { std::ofstream(root / p, std::ios::binary) << text; };
+  put("secret.txt", "outside the game");
+  put("game/Data/Level.bin", "0123456789");
+  put("game/Data/b.txt", "bb");
+  put("game/MicrosoftGame.config", "<Game><TitleId>1A2B3C4D</TitleId></Game>");
+  const std::vector<uint8_t> demo = build_demo_pe("x", 0);
+  std::ofstream(root / "game" / "game.exe", std::ios::binary)
+      .write(reinterpret_cast<const char*>(demo.data()), static_cast<std::streamsize>(demo.size()));
+  {
+    GuestCaller g;
+    Runtime& rt = g.rt;
+    Runtime fresh;  // GuestCaller loads an image from memory; only its folder is needed here
+    fresh.load_executable(root / "game" / "game.exe");
+    rt.kernel().host.host_path = fresh.kernel().host.host_path;
+    CHECK(fresh.kernel().host.title_id == 0x1A2B3C4D);
+
+    auto wide = [&](const char* s) { return rt.kernel().alloc_wstring(s); };
+    auto open = [&](const char* path, uint64_t access, uint64_t disposition) {
+      return g.hle("CreateFileW", {wide(path), access, 1, 0, disposition, 0, 0});
+    };
+    constexpr uint64_t kRead = 0x80000000, kWrite = 0x40000000, kInvalid = ~0ull;
+    const uint64_t buf = g.zeros(64), n = g.zeros(8), pos = g.zeros(8), ov = g.zeros(32);
+
+    // Case-insensitive, either slash, relative to G:\ like the console.
+    const uint64_t f = open("G:\\data\\LEVEL.BIN", kRead, 3);
+    CHECK(f != kInvalid);
+    for (const char* path : {"G:/Data/Level.bin", "Data\\Level.bin", "\\\\?\\G:\\Data\\x\\..\\Level.bin"}) {
+      const uint64_t h = open(path, kRead, 3);
+      CHECK(h != kInvalid);
+      CHECK(g.hle("CloseHandle", {h}) == 1);
+    }
+    CHECK(g.hle("GetFileType", {f}) == 1);
+    CHECK(g.hle("GetFileSizeEx", {f, pos}) == 1 && g.u64(pos) == 10);
+
+    // Sequential reads, a short read at the end, then 0 bytes with success.
+    CHECK(g.hle("ReadFile", {f, buf, 4, n, 0}) == 1 && g.u32(n) == 4);
+    CHECK(rt.memory().read_cstring(buf) == "0123");
+    CHECK(g.hle("SetFilePointerEx", {f, 4, pos, 1}) == 1 && g.u64(pos) == 8);
+    CHECK(g.hle("ReadFile", {f, buf, 40, n, 0}) == 1 && g.u32(n) == 2);
+    CHECK(g.hle("ReadFile", {f, buf, 40, n, 0}) == 1 && g.u32(n) == 0);
+    CHECK(g.hle("SetFilePointer", {f, static_cast<uint32_t>(-3), 0, 2}) == 7);
+    CHECK(g.hle("SetFilePointer", {f, static_cast<uint32_t>(-3), 0, 0}) == 0xFFFFFFFF);
+    CHECK(g.hle("GetLastError") == 131);
+
+    // Overlapped: reads at the given offset and signals the event.
+    const uint64_t ev = g.hle("CreateEventW", {0, 1, 0, 0});
+    rt.memory().write<uint64_t>(ov + 16, 6);
+    rt.memory().write<uint64_t>(ov + 24, ev);
+    CHECK(g.hle("ReadFile", {f, buf, 2, 0, ov}) == 1);
+    CHECK(rt.memory().read<char>(buf) == '6' && g.u64(ov + 8) == 2);
+    CHECK(g.hle("WaitForSingleObject", {ev, 0}) == 0);
+    CHECK(g.hle("GetOverlappedResult", {f, ov, n, 1}) == 1 && g.u32(n) == 2);
+    rt.memory().write<uint64_t>(ov + 16, 10);
+    CHECK(g.hle("ReadFile", {f, buf, 2, 0, ov}) == 0);
+    CHECK(g.hle("GetLastError") == 38);
+
+    // A duplicate stays usable after the original is closed.
+    CHECK(g.hle("DuplicateHandle", {~0ull, f, ~0ull, pos, 0, 0, 2}) == 1);
+    CHECK(g.hle("CloseHandle", {f}) == 1);
+    CHECK(g.hle("ReadFile", {f, buf, 1, n, 0}) == 0);
+    CHECK(g.hle("GetFileSize", {g.u64(pos), 0}) == 10);
+
+    // The dump can't be modified, and nothing outside the game folder is visible.
+    CHECK(open("G:\\Data\\Level.bin", kRead | kWrite, 3) == kInvalid && g.hle("GetLastError") == 5);
+    CHECK(open("G:\\Data\\Level.bin", kRead, 2) == kInvalid);
+    CHECK(open("G:\\new.bin", kWrite, 2) == kInvalid && !fs::exists(root / "game" / "new.bin"));
+    CHECK(fs::file_size(root / "game" / "Data" / "Level.bin") == 10);
+    CHECK(open("G:\\..\\secret.txt", kRead, 3) == kInvalid);
+    CHECK(open("G:\\nowhere\\x.bin", kRead, 3) == kInvalid && g.hle("GetLastError") == 3);
+    CHECK(open("C:\\Data\\Level.bin", kRead, 3) == kInvalid);
+
+    CHECK(g.hle("GetFileAttributesW", {wide("G:\\Data")}) == 0x10);
+    const uint64_t attr = g.zeros(36);
+    CHECK(g.hle("GetFileAttributesExW", {wide("G:\\Data\\b.txt"), 0, attr}) == 1);
+    CHECK(g.u32(attr) == 0x80 && g.u32(attr + 32) == 2 && rt.memory().read<uint64_t>(attr + 20) > 133000000000000000ull);
+
+    // Directory search: ".", "..", then names in order.
+    const uint64_t fd = g.zeros(592);
+    const uint64_t find = g.hle("FindFirstFileW", {wide("G:\\Data\\*"), fd});
+    CHECK(find != kInvalid && rt.kernel().read_wstring(fd + 44) == ".");
+    CHECK(g.hle("FindNextFileW", {find, fd}) == 1 && rt.kernel().read_wstring(fd + 44) == "..");
+    CHECK(g.hle("FindNextFileW", {find, fd}) == 1 && rt.kernel().read_wstring(fd + 44) == "b.txt");
+    CHECK(g.hle("FindNextFileW", {find, fd}) == 1 && rt.kernel().read_wstring(fd + 44) == "Level.bin");
+    CHECK(g.u32(fd) == 0x80 && g.u32(fd + 32) == 10);
+    CHECK(g.hle("FindNextFileW", {find, fd}) == 0 && g.hle("GetLastError") == 18);
+    CHECK(g.hle("FindClose", {find}) == 1);
+    CHECK(g.hle("FindFirstFileW", {wide("G:\\Data\\*.pak"), fd}) == kInvalid && g.hle("GetLastError") == 2);
+
+    // C stdio
+    auto str = [&](const char* s) { return rt.kernel().alloc_string(s); };
+    const uint64_t fp = g.hle("fopen", {str("G:\\Data\\Level.bin"), str("rb")});
+    CHECK(fp != 0);
+    CHECK(g.hle("fread", {buf, 4, 5, fp}) == 2);  // two whole items of four bytes
+    CHECK(g.hle("feof", {fp}) == 1);
+    CHECK(g.hle("fseek", {fp, 5, 0}) == 0 && g.hle("feof", {fp}) == 0 && g.hle("ftell", {fp}) == 5);
+    CHECK(g.hle("fclose", {fp}) == 0);
+    CHECK(g.hle("fopen", {str("G:\\Data\\Level.bin"), str("wb")}) == 0);
+    CHECK(g.hle("fopen_s", {pos, str("G:\\missing"), str("r")}) == 2 && g.u64(pos) == 0);
+  }
+  fs::remove_all(root);
+}
+
+TEST(kernel_wide_strings_are_utf8) {
+  Runtime rt;
+  const uint64_t p = rt.kernel().heap().alloc(16, true);
+  const uint16_t text[] = {0xE9, 0x20AC, 0xD83D, 0xDE00, 0};
+  rt.memory().write(p, text, sizeof text);
+  CHECK(rt.kernel().read_wstring(p) == "\xC3\xA9\xE2\x82\xAC\xF0\x9F\x98\x80");
+}
+
+// The GDK interfaces, called through their vtables as xgameruntime.lib does.
+struct GdkCaller : GuestCaller {
+  uint64_t query(const std::vector<uint8_t>& guid) {
+    const uint64_t g = code(guid), out = zeros(8);
+    CHECK(hle("QueryApiImpl", {g, g, out}) == 0);
+    return u64(out);
+  }
+  uint64_t threading = query({0xCB, 0x7D, 0x3B, 0x07, 0xCF, 0x1F, 0x30, 0x40, 0x94, 0xBE, 0xE3, 0xC9, 0xEB, 0x62, 0x34, 0x28});
+  uint64_t slot(uint64_t object, int n, std::vector<uint64_t> args) {
+    args.insert(args.begin(), object);
+    return call(u64(u64(object) + 8ull * n), args);
+  }
+  uint64_t t(int n, std::vector<uint64_t> args) { return slot(threading, n, std::move(args)); }
+  uint64_t make_queue(uint64_t work, uint64_t completion) {
+    const uint64_t out = zeros(8);
+    CHECK(t(12, {work, completion, out}) == 0);
+    return u64(out);
+  }
+  // void callback(uint32_t counters[2], bool canceled): ++counters[0]; counters[1] += canceled
+  uint64_t count = code({0xFF, 0x01, 0x01, 0x51, 0x04, 0xC3});
+};
+enum { kGetStatus = 3, kGetResultSize, kCancelOp, kRunOp, kBeginOp, kSchedule = 9, kComplete, kResult, kCreate, kComposite,
+       kGetPort, kDuplicate, kDispatch, kClose, kSubmit, kSubmitDelayed, kRegWaiter, kUnregWaiter, kTerminate,
+       kRegMonitor, kUnregMonitor, kGetProcessQueue, kSetProcessQueue, kSetSensitive, kIsEmpty };
+
+TEST(gdk_task_queue_manual_delay_waiter_terminate) {
+  GdkCaller g;
+  const uint64_t q = g.make_queue(0, 0), a = g.zeros(8), b = g.zeros(8), mon = g.zeros(8), token = g.zeros(8);
+  CHECK(g.t(kRegMonitor, {q, mon, g.count, token}) == 0);
+  CHECK(g.t(kDispatch, {q, 0, 0}) == 0);
+  CHECK(g.t(kSubmit, {q, 0, a, g.count}) == 0);
+  CHECK(g.u32(a) == 0 && g.u32(mon) == 1);  // announced, but not run before it is dispatched
+  CHECK(g.t(kIsEmpty, {q, 0}) == 0);
+  CHECK(g.t(kDispatch, {q, 1, 0}) == 0);    // other port
+  CHECK(g.t(kDispatch, {q, 0, 0}) == 1);
+  CHECK(g.u32(a) == 1 && g.u32(a + 4) == 0);
+  CHECK(g.t(kIsEmpty, {q, 0}) == 1);
+
+  CHECK(g.t(kSubmitDelayed, {q, 0, 20, a, g.count}) == 0);
+  CHECK(g.t(kDispatch, {q, 0, 1}) == 0);      // times out first
+  CHECK(g.t(kDispatch, {q, 0, 5000}) == 1);   // blocks until it is due
+  CHECK(g.u32(a) == 2);
+
+  const uint64_t ev = g.hle("CreateEventW", {0, 0, 0, 0});  // auto-reset
+  CHECK(g.t(kRegWaiter, {q, 1, ev, b, g.count, token}) == 0);
+  CHECK(g.t(kDispatch, {q, 1, 1}) == 0);
+  for (uint32_t round = 1; round <= 2; ++round) {  // re-armed after each callback
+    CHECK(g.hle("SetEvent", {ev}) == 1);
+    CHECK(g.t(kDispatch, {q, 1, 5000}) == 1);
+    CHECK(g.u32(b) == round);
+  }
+  CHECK(g.t(kUnregWaiter, {q, g.u64(token)}) == 0);
+
+  // Terminate: pending callbacks still run, marked canceled, then the final one; new ones are refused.
+  const uint64_t done = g.zeros(8);
+  CHECK(g.t(kSubmit, {q, 0, a, g.count}) == 0);
+  CHECK(g.t(kSubmitDelayed, {q, 0, 60000, a, g.count}) == 0);
+  CHECK(g.t(kTerminate, {q, 0, done, g.count}) == 0);
+  CHECK(g.t(kSubmit, {q, 0, a, g.count}) == 0x80004004);
+  CHECK(g.t(kDispatch, {q, 0, 0}) == 1 && g.t(kDispatch, {q, 0, 0}) == 1);
+  CHECK(g.u32(a) == 4 && g.u32(a + 4) == 2 && g.u32(done) == 0);
+  CHECK(g.t(kDispatch, {q, 1, 0}) == 1);
+  CHECK(g.u32(done) == 1);
+  CHECK(g.t(kDispatch, {q, 1, 0xFFFFFFFF}) == 0);  // terminated: doesn't wait forever
+  CHECK(g.t(kClose, {q}) == 0);
+  CHECK(g.t(kSubmit, {q, 0, a, g.count}) == 0x8924010C);
+}
+
+TEST(gdk_task_queue_pool_immediate_composite) {
+  GdkCaller g;
+  // Two pool callbacks where the first waits for an event the second sets: this only
+  // finishes if a callback can block while others run. ctx = {event, function}.
+  const uint64_t call_ctx = g.code({0x48, 0x83, 0xEC, 0x28,                    // sub rsp, 0x28
+                                    0x48, 0x8B, 0x41, 0x08, 0x48, 0x8B, 0x09,  // mov rax, [rcx+8]; mov rcx, [rcx]
+                                    0xBA, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xD0,  // mov edx, INFINITE; call rax
+                                    0x48, 0x83, 0xC4, 0x28, 0xC3});            // add rsp, 0x28; ret
+  const uint64_t ev = g.hle("CreateEventW", {0, 1, 0, 0}), ctx = g.zeros(32), n = g.zeros(8);
+  g.rt.memory().write<uint64_t>(ctx, ev);
+  g.rt.memory().write<uint64_t>(ctx + 8, g.rt.kernel().bind_import("test", "WaitForSingleObject"));
+  g.rt.memory().write<uint64_t>(ctx + 16, ev);
+  g.rt.memory().write<uint64_t>(ctx + 24, g.rt.kernel().bind_import("test", "SetEvent"));
+  const uint64_t pool = g.make_queue(1, 2);
+  CHECK(g.t(kSubmit, {pool, 0, ctx, call_ctx}) == 0);
+  CHECK(g.t(kSubmit, {pool, 0, ctx + 16, call_ctx}) == 0);
+  CHECK(g.t(kSubmit, {pool, 1, n, g.count}) == 0);
+  CHECK(g.t(kTerminate, {pool, 1, 0, 0}) == 0);  // waits for all of them
+  CHECK(g.u32(n) == 1);
+  CHECK(g.hle("WaitForSingleObject", {ev, 0}) == 0);
+
+  const uint64_t now = g.make_queue(3, 0);
+  CHECK(g.t(kSubmit, {now, 0, n, g.count}) == 0);
+  CHECK(g.u32(n) == 2);  // ran inside the submit call
+
+  const uint64_t manual = g.make_queue(0, 0), port = g.zeros(8), out = g.zeros(8);
+  CHECK(g.t(kGetPort, {manual, 0, port}) == 0);
+  CHECK(g.t(kComposite, {g.u64(port), g.u64(port), out}) == 0);
+  CHECK(g.t(kSubmit, {g.u64(out), 1, n, g.count}) == 0);  // both ports are `manual`'s work port
+  CHECK(g.t(kDispatch, {manual, 0, 0}) == 1);
+  CHECK(g.u32(n) == 3);
+
+  CHECK(g.t(kSetProcessQueue, {0}) == 0);
+  CHECK(g.t(kGetProcessQueue, {out}) == 0 && g.u64(out) == 0);
+  CHECK(g.t(kSetProcessQueue, {manual}) == 0);
+  CHECK(g.t(kGetProcessQueue, {out}) == 1 && g.u64(out) == manual);
+}
+
+// Sable's idle service threads must neither keep a finished title alive nor hide a deadlock.
+TEST(gdk_service_threads_are_background) {
+  for (const bool deadlock : {false, true}) {
+    GdkCaller g;
+    const uint64_t n = g.zeros(8), q = g.make_queue(1, 1);
+    CHECK(g.t(kSubmit, {q, 0, n, g.count}) == 0);
+    auto& s = g.rt.cpu().state();
+    s.gpr[RCX] = deadlock ? g.hle("CreateEventW", {0, 0, 0, 0}) : 5;
+    s.gpr[RDX] = 0xFFFFFFFF;
+    s.gpr[RSP] = Runtime::kStackTop - 0x1000;
+    g.rt.cpu().push64(g.halt);
+    s.rip = g.rt.kernel().bind_import("test", deadlock ? "WaitForSingleObject" : "ExitThread");
+    const RunResult r = g.rt.run({});
+    CHECK(r.deadlock == deadlock && r.exited == !deadlock);
+    CHECK(g.u32(n) == 1);  // the pool callback still ran
+  }
+}
+
+TEST(gdk_async_run_provider_and_results) {
+  GdkCaller g;
+  auto& m = g.rt.memory();
+  const uint64_t counters = g.zeros(32), block = g.zeros(56), size = g.zeros(8), result = g.zeros(8);
+  auto status = [&](bool wait) { return g.t(kGetStatus, {block, wait}); };
+
+  // XAsyncRun on the process queue; the completion callback has run once the wait returns.
+  // void done(XAsyncBlock* b): ++*(int*)b->context     HRESULT work(b): ++((int*)b->context)[1]; return S_OK
+  const uint64_t done = g.code({0x48, 0x8B, 0x41, 0x08, 0xFF, 0x00, 0xC3});
+  const uint64_t work = g.code({0x48, 0x8B, 0x41, 0x08, 0xFF, 0x40, 0x04, 0x31, 0xC0, 0xC3});
+  m.write<uint64_t>(block + 8, counters);
+  m.write<uint64_t>(block + 16, done);
+  CHECK(g.t(kRunOp, {block, work}) == 0);
+  CHECK(status(true) == 0);
+  CHECK(g.u32(counters + 4) == 1);
+
+  // A provider: ++context[op]; for GetResult also *(uint32_t*)data->buffer = 42; returns S_OK.
+  const uint64_t provider = g.code({0x48, 0x8B, 0x42, 0x18, 0xFF, 0x04, 0x88, 0x83, 0xF9, 0x02, 0x75, 0x0A, 0x48, 0x8B, 0x42,
+                                    0x10, 0xC7, 0x00, 0x2A, 0x00, 0x00, 0x00, 0x31, 0xC0, 0xC3});
+  const uint64_t q = g.make_queue(0, 0), ops = g.zeros(32), id = 0x77;
+  auto begin = [&] {
+    m.write<uint64_t>(block, q);
+    return g.t(kBeginOp, {block, ops, id, 0, provider});
+  };
+  m.write<uint32_t>(counters, 0);
+  CHECK(begin() == 0);
+  CHECK(begin() == 0x80070057);  // the block is in use
+  CHECK(status(false) == 0x8000000A);
+  CHECK(g.t(kResult, {block, id, 8, result, size}) == 0x8000000A);
+  CHECK(g.t(kComplete, {block, 0, 4}) == 0);
+  CHECK(status(false) == 0 && g.u32(counters) == 0);
+  CHECK(g.t(kDispatch, {q, 1, 0}) == 1 && g.u32(counters) == 1);  // completion callback
+  CHECK(g.t(kGetResultSize, {block, size}) == 0 && g.u64(size) == 4);
+  CHECK(g.t(kResult, {block, id, 8, result, size}) == 0 && g.u32(result) == 42);
+  CHECK(g.t(kResult, {block, id, 8, result, size}) == 0x8000000E);  // only once
+  CHECK(g.u32(ops) == 1 && g.u32(ops + 8) == 1 && g.u32(ops + 16) == 1);  // Begin, GetResult, Cleanup
+
+  // Terminating the queue cancels scheduled work: Cancel, no DoWork, status E_ABORT, then Cleanup.
+  CHECK(begin() == 0);
+  CHECK(g.t(kSchedule, {block, 0}) == 0);
+  CHECK(g.t(kSchedule, {block, 0}) == 0x8000FFFF);
+  CHECK(g.t(kTerminate, {q, 0, 0, 0}) == 0);
+  CHECK(g.t(kDispatch, {q, 0, 0}) == 1 && g.t(kDispatch, {q, 1, 0}) == 1);
+  CHECK(status(false) == 0x80004004);
+  CHECK(g.u32(ops + 4) == 0 && g.u32(ops + 12) == 1 && g.u32(ops + 16) == 2 && g.u32(counters) == 2);
+  CHECK(g.t(kDispatch, {q, 0, 0xFFFFFFFF}) == 0);  // termination finished
+}
+
+TEST(gdk_system_game_and_feature_interfaces) {
+  GdkCaller g;
+  const uint64_t buf = g.zeros(128), used = g.zeros(8);
+  const uint64_t sys = g.query({0x1A, 0xBD, 0x49, 0xE3, 0x20, 0xFC, 0x40, 0x4E, 0xB9, 0x9C, 0x41, 0x78, 0xCC, 0x6B, 0x40, 0x9F});
+  CHECK(g.slot(sys, 4, {128, buf, used}) == 0);
+  CHECK(g.rt.memory().read_cstring(buf) == "RETAIL" && g.u64(used) == 7);
+  CHECK(g.slot(sys, 3, {4, buf, used}) == 0x8007007A);
+  const uint64_t game = g.query({0x4E, 0x34, 0x3A, 0x97, 0xBF, 0x24, 0x0F, 0x4D, 0x84, 0x57, 0x56, 0xC5, 0x34, 0x89, 0x2B, 0x29});
+  CHECK(g.slot(game, 3, {buf}) == 0x80004005);  // no MicrosoftGame.config
+  g.rt.kernel().host.title_id = 0x1A2B3C4D;
+  CHECK(g.slot(game, 3, {buf}) == 0 && g.u32(buf) == 0x1A2B3C4D);
+  const uint64_t feature = g.query({0x87, 0xFE, 0x36, 0x88, 0xB9, 0xED, 0xE3, 0x4F, 0x8D, 0xAD, 0x05, 0xF0, 0xD2, 0xCD, 0x5B, 0x40});
+  CHECK(g.slot(feature, 3, {16}) == 1 && g.slot(feature, 3, {18}) == 0);  // XTaskQueue yes, XUser not yet
+  CHECK(g.rt.kernel().gdk_requests.empty());
+}
+
 TEST(hle_crt_math_uses_xmm_registers) {
   Runtime rt;
   rt.load_image(build_demo_pe("x", 0));

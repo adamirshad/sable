@@ -9,7 +9,6 @@
 #include <cstdlib>
 #include <algorithm>
 #include <cstring>
-#include <filesystem>
 #include <iostream>
 #include <string>
 #include <unordered_map>
@@ -405,9 +404,9 @@ void guest_out(Kernel& k, const std::string& s) {
 }
 uint64_t hle_GetStdHandle(Kernel&, X64Interpreter& c) { return kStdHandleBase | (arg(c, 0) & 0xFF); }
 uint64_t hle_WriteFile(Kernel& k, X64Interpreter& c) {
-  const uint64_t h = arg(c, 0), buf = arg(c, 1), n = arg(c, 2), written = arg(c, 3);
+  const uint64_t h = arg(c, 0), buf = arg(c, 1), n = arg(c, 2) & 0xFFFFFFFF, written = arg(c, 3);
   if ((h & ~0xFFull) != kStdHandleBase) {
-    set_last_error(k, 6);  // ERROR_INVALID_HANDLE: real file I/O isn't emulated yet
+    set_last_error(k, k.files.count(h) ? 5 : 6);  // ACCESS_DENIED: the game drive is read-only / INVALID_HANDLE
     return 0;
   }
   std::string s(n, '\0');
@@ -447,6 +446,7 @@ uint64_t hle_WriteConsoleW(Kernel& k, X64Interpreter& c) {
 
 uint64_t hle_GetFileType(Kernel& k, X64Interpreter& c) {
   if (is_std_handle(arg(c, 0))) return 2;  // FILE_TYPE_CHAR
+  if (k.files.count(arg(c, 0))) return 1;     // FILE_TYPE_DISK
   set_last_error(k, 6);
   return 0;  // FILE_TYPE_UNKNOWN
 }
@@ -644,23 +644,6 @@ uint64_t hle_RtlPcToFileHeader(Kernel& k, X64Interpreter& c) {
 // Registry: the guest sees an empty registry for now.
 uint64_t hle_reg_not_found(Kernel&, X64Interpreter&) { return 2; }  // ERROR_FILE_NOT_FOUND
 
-// File attributes for paths on the game drive (G:\ = the game folder); anything else "not found".
-uint64_t file_attributes(Kernel& k, X64Interpreter& c, bool wide) {
-  const std::string guest = wide ? k.read_wstring(arg(c, 0)) : k.memory().read_cstring(arg(c, 0));
-  const std::string host = k.host.host_path ? k.host.host_path(guest) : std::string{};
-  std::error_code ec;
-  if (!host.empty() && std::filesystem::exists(host, ec))
-    return std::filesystem::is_directory(host, ec) ? 0x10 : 0x80;  // DIRECTORY / NORMAL
-  set_last_error(k, 2);  // ERROR_FILE_NOT_FOUND
-  return 0xFFFFFFFFu;    // INVALID_FILE_ATTRIBUTES
-}
-uint64_t hle_GetFileAttributesW(Kernel& k, X64Interpreter& c) { return file_attributes(k, c, true); }
-uint64_t hle_GetFileAttributesA(Kernel& k, X64Interpreter& c) { return file_attributes(k, c, false); }
-uint64_t hle_CreateFile(Kernel& k, X64Interpreter&) {
-  set_last_error(k, 2);
-  return ~0ull;  // INVALID_HANDLE_VALUE
-}
-
 // ---------------------------------------------------------------- Xbox memory (xmem.dll)
 // XMemAlloc(size, attributes) / XMemFree(p, attributes) and the default variants.
 uint64_t hle_XMemAlloc(Kernel& k, X64Interpreter& c) { return k.heap().alloc(arg(c, 0), false); }
@@ -792,9 +775,6 @@ void register_win32_hle(std::unordered_map<std::string, HleFn>& t) {
                         "RegGetValueW", "RegGetValueA"})
     t[n] = hle_reg_not_found;
   t["RegCloseKey"] = ret0;
-  t["GetFileAttributesW"] = hle_GetFileAttributesW;
-  t["GetFileAttributesA"] = hle_GetFileAttributesA;
-  for (const char* n : {"CreateFileW", "CreateFileA", "CreateFile2"}) t[n] = hle_CreateFile;
 
   // Xbox memory: XMemVirtualAlloc has VirtualAlloc's leading arguments
   t["XMemVirtualAlloc"] = hle_VirtualAlloc;

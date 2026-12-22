@@ -10,6 +10,7 @@ namespace sable {
 
 void register_win32_hle(std::unordered_map<std::string, HleFn>& table);
 void register_gdk_hle(std::unordered_map<std::string, HleFn>& table);
+void register_file_hle(std::unordered_map<std::string, HleFn>& table);
 void register_thread_hle(std::unordered_map<std::string, HleFn>& table);
 void register_crt_math_hle(std::unordered_map<std::string, HleFn>& table);
 
@@ -78,6 +79,7 @@ const std::unordered_map<std::string, HleFn>& table() {
       {"GetCurrentProcessId", hle_return_one},
     };
     register_win32_hle(m);  // hle_win32.cpp
+    register_file_hle(m);   // hle_file.cpp
     register_gdk_hle(m);    // hle_gdk.cpp
     register_thread_hle(m); // hle_threads.cpp
     register_crt_math_hle(m);  // hle_crt_math.cpp
@@ -92,6 +94,7 @@ Kernel::Kernel(Memory& mem) : mem_(mem) {
   thunks_.push_back({"<sable>", "<return from entry point>", nullptr, 0});
   thunks_.push_back({"<sable>", "<return from host call>", nullptr, 0});
   thunks_.push_back({"<sable>", "<return from thread start routine>", nullptr, 0});
+  thunks_.push_back({"<sable>", "<continuation>", nullptr, 0});
 }
 
 bool Kernel::is_implemented(const std::string& name) { return table().count(name) != 0; }
@@ -113,9 +116,46 @@ std::string Kernel::read_wstring(uint64_t addr, size_t max_len) const {
   for (size_t k = 0; k < max_len; ++k) {
     const uint16_t c = mem_.read<uint16_t>(addr + 2 * k);
     if (!c) break;
-    s.push_back(c < 0x80 ? static_cast<char>(c) : '?');
+    uint32_t cp = c;
+    if (c >= 0xD800 && c < 0xDC00 && k + 1 < max_len) {  // surrogate pair
+      const uint16_t lo = mem_.read<uint16_t>(addr + 2 * (k + 1));
+      if (lo >= 0xDC00 && lo < 0xE000) {
+        cp = 0x10000 + ((c - 0xD800u) << 10) + (lo - 0xDC00u);
+        ++k;
+      }
+    }
+    if (cp < 0x80) {
+      s.push_back(static_cast<char>(cp));
+      continue;
+    }
+    const int extra = cp < 0x800 ? 1 : cp < 0x10000 ? 2 : 3;
+    static constexpr uint8_t kLead[] = {0, 0xC0, 0xE0, 0xF0};
+    s.push_back(static_cast<char>(kLead[extra] | (cp >> (6 * extra))));
+    for (int i = extra - 1; i >= 0; --i) s.push_back(static_cast<char>(0x80 | ((cp >> (6 * i)) & 0x3F)));
   }
   return s;
+}
+
+uint64_t Kernel::run_guest(X64Interpreter& cpu, uint64_t fn, const std::vector<uint64_t>& args, Then then) {
+  static const Reg kArgRegs[] = {RCX, RDX, R8, R9};
+  auto& s = cpu.state();
+  const uint64_t original = s.gpr[RSP];
+  const uint64_t frame = (original - 0x20) & ~0xFull;  // aligned, with shadow space
+  threads_.current()->continuations.push_back({frame, original, std::move(then)});
+  for (size_t k = 0; k < args.size() && k < 4; ++k) s.gpr[kArgRegs[k]] = args[k];
+  s.gpr[RSP] = frame;
+  cpu.push64(kContinuationThunk);  // where `fn` returns to
+  cpu.push64(fn);                  // where this handler "returns" to
+  return 0;
+}
+
+uint64_t Kernel::block_then(X64Interpreter& cpu, Wait wait, Then then) {
+  if (host_call_depth > 0) return then(0);  // DllMain, CRT initialisers: can't be parked
+  const uint64_t rsp = cpu.state().gpr[RSP];
+  threads_.current()->continuations.push_back({rsp, rsp, std::move(then)});
+  cpu.push64(kContinuationThunk);
+  threads_.block(std::move(wait));
+  return 0;
 }
 
 uint64_t Kernel::bind_import(const std::string& dll, const std::string& name) {
@@ -138,6 +178,22 @@ bool Kernel::handle_trap(X64Interpreter& cpu) {
   }
   if (idx == 2) {  // a thread's start routine returned: its return value is the exit code
     threads_.exit_current(static_cast<uint32_t>(s.gpr[RAX]));
+    return true;
+  }
+  if (idx == 3) {  // a guest callback returned, or a wait finished
+    auto& stack = threads_.current()->continuations;
+    // Frames that don't match belong to callbacks the guest unwound past (longjmp, exceptions).
+    while (!stack.empty() && stack.back().resume_rsp != s.gpr[RSP]) stack.pop_back();
+    if (stack.empty()) {
+      std::cerr << "[hle] continuation without a frame\n";
+      return false;
+    }
+    Continuation f = std::move(stack.back());
+    stack.pop_back();
+    s.gpr[RSP] = f.original_rsp;
+    s.gpr[RAX] = f.fn(s.gpr[RAX]);
+    if (exited_) return false;
+    s.rip = cpu.pop64();
     return true;
   }
   if (idx >= thunks_.size()) {
@@ -176,7 +232,7 @@ void Kernel::print_report(std::ostream& os) const {
      << missing << " missing\n";
   if (threads_created) os << "Threads: " << threads_created << " created\n" << threads_.describe();
   if (!gdk_requests.empty()) {
-    os << "GDK runtime interfaces requested (not implemented yet): " << gdk_requests.size() << "\n";
+    os << "GDK runtime interfaces requested but not implemented yet: " << gdk_requests.size() << "\n";
     for (const auto& [ids, n] : gdk_requests) os << "  " << ids << "  (" << n << "x)\n";
   }
   for (const auto& [dll, list] : by_dll) {

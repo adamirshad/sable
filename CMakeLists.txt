@@ -27,6 +27,7 @@ add_library(sable_core STATIC
   src/loader/game_package.cpp
   src/kernel/hle_kernel.cpp
   src/kernel/hle_win32.cpp
+  src/kernel/hle_file.cpp
   src/kernel/hle_gdk.cpp
   src/kernel/hle_threads.cpp
   src/kernel/threads.cpp

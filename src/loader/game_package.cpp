@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <sstream>
@@ -55,6 +56,15 @@ bool file_is_xvd(const fs::path& p) {
   char magic[8] = {};
   in.read(magic, 8);
   return in && std::memcmp(magic, "msft-xvd", 8) == 0;
+}
+
+uint32_t read_title_id(const fs::path& game_folder) {
+  std::ifstream in(game_folder / "MicrosoftGame.config");
+  std::stringstream ss;
+  ss << in.rdbuf();
+  const std::string xml = ss.str(), tag = "<TitleId>";
+  const size_t t = xml.find(tag);
+  return t == std::string::npos ? 0 : static_cast<uint32_t>(std::strtoul(xml.c_str() + t + tag.size(), nullptr, 16));
 }
 
 GamePackage resolve_game(const fs::path& input) {
